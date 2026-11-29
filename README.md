@@ -47,6 +47,12 @@ LexLocal gives attorneys a private research assistant that can:
 - Configurable model and temperature, saved independently from the Summarizer.
 - Grounded responses: if the answer isn't in your documents, the application says so.
 
+### 🕸 Graph Explorer
+- Draws the provisions loaded on the **Legal Sources** tab and how they cite and incorporate one another, starting from one or more provisions you choose.
+- Narrow the focus by source, by the number of links out from the start (1–4), and by unticking individual provisions. A diagram shows at most 60, nearest first.
+- **Send to Chat** attaches the selected provisions to your next questions. Up to 12,000 characters of their text is included, nearest first, and the tab lists any that will not fit.
+- Optionally limits the assistant's legal graph search to the selection. Knowledge bases ticked on the Chat tab are still searched, and the model may still draw on its general training, so check its citations.
+
 ### 🏛 CourtListener Integration
 - Search by natural-language description (AI extracts structured parameters) or fill in fields manually.
 - Filter by court (federal circuits, district courts, state courts), opinion issue date range, and keyword.

@@ -26,6 +26,7 @@ _TOOL_STATUS = {
 
 def _make_tools(
     kb_names: list[str], embed_model: str, ollama_base: str, graph_hops: int = 2,
+    allowed_provisions: list[str] | None = None,
 ):
     """
     Return a fresh set of tool functions whose KB/model settings are
@@ -72,17 +73,26 @@ def _make_tools(
 
         # The caller's graph_hops is the ceiling; the model may only narrow it
         depth = min(hops, graph_hops) if hops > 0 else graph_hops
+        allowed = None if allowed_provisions is None else set(allowed_provisions)
         try:
-            matches = search_provisions(query, KUZU_DIR, limit=10)
+            matches = search_provisions(
+                query, KUZU_DIR, limit=10, allowed=allowed_provisions,
+            )
             if not matches:
+                if allowed is not None:
+                    return (
+                        "No matching provisions in the attorney's selection. The "
+                        "search is restricted to that selection."
+                    )
                 return "No matching provisions found in the legal graph."
             results = []
             for m in matches[:5]:
-                text = get_provision_text(m["id"], KUZU_DIR)
+                text = get_provision_text(m["id"], KUZU_DIR, allowed)
                 results.append(
                     f"**{m['title']}** ({m['source']} — {m['url']})\n{text[:2000]}"
                 )
-            if depth > 1:
+            # A restricted search never walks beyond the selection
+            if depth > 1 and allowed is None:
                 graph = traverse_from_provision(matches[0]["id"], depth, KUZU_DIR)
                 shown = {m["id"] for m in matches[:5]}
                 related = [
@@ -111,6 +121,7 @@ def run_agent(
     ollama_base: str = DEFAULT_OLLAMA_BASE,
     graph_hops: int = 2,
     context: str = "",
+    allowed_provisions: list[str] | None = None,
 ) -> Generator[str, None, None]:
     """
     Run the LangGraph ReAct agent and stream back text fragments.
@@ -121,7 +132,8 @@ def run_agent(
 
     graph_hops bounds how far search_legal_graph may walk the legal graph.
     context is background (such as research-plan results) given to the model
-    ahead of the user's message.
+    ahead of the user's message.  allowed_provisions, when not None, limits
+    search_legal_graph to those provision ids.
     """
     llm = ChatOllama(
         model=chat_model,
@@ -130,7 +142,9 @@ def run_agent(
         streaming=True,
     )
 
-    tools = _make_tools(list(kb_names), embed_model, ollama_base, graph_hops)
+    tools = _make_tools(
+        list(kb_names), embed_model, ollama_base, graph_hops, allowed_provisions,
+    )
     agent = create_react_agent(llm, tools=tools, prompt=LEGAL_SYSTEM_PROMPT)
 
     if context:

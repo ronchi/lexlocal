@@ -75,10 +75,13 @@ def traverse_from_provision(provision_id: str, hops: int, db_path: str) -> dict:
     return {"nodes": list(nodes.values()), "edges": list(edges.values())}
 
 
-def get_provision_text(provision_id: str, db_path: str) -> str:
+def get_provision_text(
+    provision_id: str, db_path: str, allowed: set[str] | None = None,
+) -> str:
     """
     The full text of a provision followed by the provisions it cites or
     incorporates (one hop).  Returns "" when the provision is not in the graph.
+    When *allowed* is given, only linked provisions in it are appended.
     """
     with connect(db_path) as conn:
         main = rows(
@@ -95,7 +98,8 @@ def get_provision_text(provision_id: str, db_path: str) -> str:
                 "RETURN b.id, b.title, b.body ORDER BY b.id",
                 {"id": provision_id},
             ):
-                linked.append((heading, *row))
+                if allowed is None or row[0] in allowed:
+                    linked.append((heading, *row))
 
     title, body = main[0]
     out = [f"{title}  [{provision_id}]\n{body}"]
@@ -109,7 +113,13 @@ def get_provision_text(provision_id: str, db_path: str) -> str:
     return "\n\n".join(out)
 
 
-def _summaries(conn, where: str, params: dict, limit: int, order: str = "p.id") -> list[dict]:
+def _summaries(
+    conn, where: str, params: dict, limit: int, order: str = "p.id",
+    allowed: list[str] | None = None,
+) -> list[dict]:
+    if allowed is not None:
+        where = f"({where}) AND p.id IN $allowed"
+        params = {**params, "allowed": list(allowed)}
     return [
         {"id": r[0], "title": r[1], "source": r[2], "url": r[3]}
         for r in rows(
@@ -121,13 +131,19 @@ def _summaries(conn, where: str, params: dict, limit: int, order: str = "p.id") 
     ]
 
 
-def search_provisions(query_text: str, db_path: str, limit: int = 20) -> list[dict]:
+def search_provisions(
+    query_text: str,
+    db_path: str,
+    limit: int = 20,
+    allowed: list[str] | None = None,
+) -> list[dict]:
     """
     Search provisions.  Results are ordered: provisions cited in the query, then
     those containing the whole phrase, then those matching most of its keywords.
+    When *allowed* is given, only those provision ids are searched.
     """
     query_text = (query_text or "").strip()
-    if not query_text:
+    if not query_text or (allowed is not None and not allowed):
         return []
     results: dict[str, dict] = {}
 
@@ -141,6 +157,7 @@ def search_provisions(query_text: str, db_path: str, limit: int = 20) -> list[di
         for citation in extract_citations(query_text, known_parts=known_cfr_parts()):
             add(_summaries(
                 conn, "p.id = $id", {"id": provision_id(*citation)}, 1,
+                allowed=allowed,
             ))
 
         add(_summaries(
@@ -148,6 +165,7 @@ def search_provisions(query_text: str, db_path: str, limit: int = 20) -> list[di
             "lower(p.title) CONTAINS $q OR lower(p.body) CONTAINS $q",
             {"q": query_text.lower()}, limit,
             order="CASE WHEN lower(p.title) CONTAINS $q THEN 0 ELSE 1 END, p.id",
+            allowed=allowed,
         ))
 
         words = [
@@ -170,7 +188,7 @@ def search_provisions(query_text: str, db_path: str, limit: int = 20) -> list[di
             needed = (len(words) + 1) // 2
             add(_summaries(
                 conn, f"({matched}) >= {needed}", params, limit,
-                order=f"({score}) DESC, p.id",
+                order=f"({score}) DESC, p.id", allowed=allowed,
             ))
 
     return list(results.values())

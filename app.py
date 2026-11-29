@@ -20,7 +20,9 @@ This application is distributed under the MIT license.
 ======================================================================
 """
 
+import functools
 import os
+import re
 import sys
 import json
 import queue
@@ -28,6 +30,7 @@ import socket
 import platform
 import subprocess
 import threading
+import uuid
 from pathlib import Path
 
 import gradio as gr
@@ -223,6 +226,14 @@ from config import (
     KUZU_DIR,
 )
 from agents.legal_agent import run_agent
+from graph.explore import (
+    available_sources,
+    long_label,
+    neighbourhood,
+    render_svg,
+    selection_text,
+    short_label,
+)
 from agents.mind_map import (
     PlanError,
     generate_mind_map,
@@ -346,6 +357,8 @@ _REDRAW_TABLES_JS = """
 _PLAN_COLUMNS = ["ID", "Task", "Depth", "Include"]
 # Longest research context handed to the model from the Chat tab
 _MAX_CHAT_CONTEXT = 12_000
+# Provision text sent from the Graph Explorer, within the chat context limit
+_MAX_GRAPH_TEXT = 12_000
 
 
 def _plan_frame(tasks: list[dict]) -> pd.DataFrame:
@@ -375,6 +388,22 @@ def _plan_rows(frame, default_depth: int) -> list[dict]:
             "include": bool(include) and not pd.isna(include),
         })
     return tasks
+
+
+# First line of a Graph Explorer context; the id ties it to its selection
+_GRAPH_CONTEXT_RE = re.compile(r"^⚖ Legal graph selection #(\w+)( \(restricted\))?")
+
+
+def _allowed_provisions(context: str, focus: dict | None) -> list[str] | None:
+    """
+    The provisions the graph search is limited to for this chat context, or
+    None when it is unrestricted.  A restricted context whose selection is no
+    longer held allows nothing, rather than everything.
+    """
+    match = _GRAPH_CONTEXT_RE.match(context or "")
+    if not match or not match.group(2):
+        return None
+    return list((focus or {}).get(match.group(1), []))
 
 
 def _message_text(content) -> str:
@@ -454,6 +483,8 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
 
         # Shared state: raw CourtListener search results list
         _cl_results_state = gr.State([])
+        # Graph Explorer selections sent to Chat: {selection id: [provision ids]}
+        _graph_focus = gr.State({})
 
         # No background timers for KB or URL — refreshes are triggered explicitly
         # after each mutating operation so the UI is never interrupted mid-scroll.
@@ -690,6 +721,60 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                 label="Citation Linking Log", lines=10, interactive=False,
                 elem_classes=["log-box"],
             )
+
+        # ================================================================
+        # Graph Explorer
+        # ================================================================
+        with gr.Tab("🕸 Graph Explorer") as explorer_tab:
+
+            gr.Markdown(
+                "See how loaded provisions link to one another, choose the ones "
+                "that matter, and send them to the 💬 Chat tab as the focus of "
+                "your next question."
+            )
+            _gx_graph = gr.State({"nodes": [], "edges": [], "omitted": 0})
+            _gx_excluded = gr.State([])
+            _gx_known_sources = gr.State([])
+            with gr.Row():
+                with gr.Column(scale=1):
+                    gr.Markdown("### 1 — Starting provisions")
+                    gx_query = gr.Textbox(
+                        label="Search the graph",
+                        placeholder="49 CFR 192.611, or keywords",
+                    )
+                    gx_search_btn = gr.Button("🔎 Search")
+                    gx_start = gr.Dropdown(
+                        choices=[], value=[], multiselect=True,
+                        label="Start from (pick one or more)",
+                    )
+                    gr.Markdown("### 2 — Focus")
+                    gx_sources = gr.CheckboxGroup(
+                        choices=[], value=[], label="Sources to include",
+                    )
+                    gx_depth = gr.Slider(
+                        minimum=1, maximum=4, value=1, step=1,
+                        label="Links out from the start",
+                    )
+                    gx_status = gr.Markdown("")
+                with gr.Column(scale=2):
+                    gx_diagram = gr.HTML(render_svg({"nodes": [], "edges": []}, set(), []))
+                    gr.Markdown("### 3 — Provisions in focus")
+                    with gr.Row():
+                        gx_all_btn = gr.Button("Select all", size="sm")
+                        gx_none_btn = gr.Button("Select none", size="sm")
+                    gx_nodes = gr.CheckboxGroup(
+                        choices=[], value=[], label="Untick a provision to leave it out",
+                        elem_classes=["gx-nodes"],
+                    )
+                    gr.Markdown("### 4 — Use in Chat")
+                    gx_size = gr.Markdown("")
+                    gx_strict = gr.Checkbox(
+                        value=True,
+                        label="Limit the assistant's legal graph search to this selection",
+                        info="Knowledge bases ticked on the Chat tab are still searched.",
+                    )
+                    gx_send_btn = gr.Button("💬 Send to Chat", variant="primary")
+                    gx_send_status = gr.Markdown("")
 
         # ================================================================
         # Tab 3 — CourtListener
@@ -1585,7 +1670,8 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
         _btn_running = (gr.update(visible=False), gr.update(visible=True))
         _btn_idle    = (gr.update(visible=True),  gr.update(visible=False))
 
-        def chat(user_msg, history, kb_names, chat_model, temperature, ollama_base):
+        def chat(user_msg, history, kb_names, chat_model, temperature, ollama_base,
+                 graph_focus):
             if not user_msg.strip():
                 yield history, "", *_btn_idle
                 return
@@ -1605,6 +1691,7 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                     user_msg, chat_model, temperature,
                     kb_names or [], DEFAULT_EMBED_MODEL, ollama_base,
                     context=context,
+                    allowed_provisions=_allowed_provisions(context, graph_focus),
                 ):
                     response += chunk
                     history[-1]["content"] = response
@@ -1614,7 +1701,8 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             yield history, "", *_btn_idle
 
         _chat_inputs  = [msg_input, chatbot, kb_checkboxes,
-                         chat_model_dd, temperature_sl, chat_ollama_url]
+                         chat_model_dd, temperature_sl, chat_ollama_url,
+                         _graph_focus]
         _chat_outputs = [chatbot, msg_input, send_btn, stop_btn]
 
         chat_run = send_btn.click(chat, inputs=_chat_inputs, outputs=_chat_outputs)
@@ -1935,6 +2023,166 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             add_to_chat_fn,
             inputs=[plan_results, _plan_state, plan_tree, traversal_depth_sl, chatbot],
             outputs=[chatbot, plan_status],
+        )
+
+        # ── Graph Explorer ────────────────────────────────────────────────────
+
+        def gx_sources_fn(ticked, known):
+            """Refresh the source list, ticking newly loaded sources."""
+            sources = available_sources(KUZU_DIR)
+            value = [s for s in sources if s in (ticked or []) or s not in (known or [])]
+            return gr.CheckboxGroup(choices=sources, value=value), sources
+
+        def gx_search_fn(query, chosen):
+            from graph.query import search_provisions
+            chosen = chosen or []
+            found = search_provisions(query, KUZU_DIR, limit=25)
+            choices = {i: short_label(i) for i in chosen}
+            for item in found:
+                choices[item["id"]] = long_label(item["id"], item["title"])
+            if found:
+                message = f"{len(found)} match(es). Pick starting provisions from the list."
+            elif (query or "").strip():
+                message = "⚠ Nothing found. Load sources on the ⚖ Legal Sources tab."
+            else:
+                message = "⚠ Enter a citation or keywords to search for."
+            return (
+                gr.Dropdown(choices=[(t, i) for i, t in choices.items()], value=chosen),
+                message,
+            )
+
+        def gx_view(graph, excluded, sources):
+            """Diagram and size summary for the current selection."""
+            selected = [n for n in graph["nodes"] if n["id"] not in set(excluded)]
+            diagram = render_svg(graph, {n["id"] for n in selected}, sources)
+            if not graph["nodes"]:
+                return diagram, ""
+            if not selected:
+                return diagram, "⚠ No provisions are selected."
+            text, left_out, shortened = selection_text(selected, KUZU_DIR, _MAX_GRAPH_TEXT)
+            summary = (
+                f"**{len(selected)}** provision(s) selected · "
+                f"**{len(text):,}** of {_MAX_GRAPH_TEXT:,} characters used."
+            )
+            titles = {n["id"]: short_label(n["id"], n["title"]) for n in selected}
+            if shortened:
+                summary += "\n\n⚠ Shortened to fit: " + ", ".join(titles[i] for i in shortened)
+            if left_out:
+                named = ", ".join(titles[i] for i in left_out[:8])
+                if len(left_out) > 8:
+                    named += f" and {len(left_out) - 8} more"
+                summary += (
+                    f"\n\n⚠ The text of {len(left_out)} provision(s) will **not** fit: "
+                    f"{named}. Untick others to make room."
+                )
+            return diagram, summary
+
+        def gx_build_fn(start, sources, depth, excluded, known):
+            graph = neighbourhood(start or [], sources or [], int(depth), KUZU_DIR)
+            ids = [n["id"] for n in graph["nodes"]]
+            # Picking a provision as a start brings it back into the selection
+            excluded = [i for i in excluded or [] if i not in set(start or [])]
+            choices = [
+                (long_label(n["id"], n["title"]), n["id"]) for n in graph["nodes"]
+            ]
+            status = ""
+            if graph["omitted"]:
+                status = (
+                    f"⚠ Showing the nearest {len(ids)} provisions; at least "
+                    f"{graph['omitted']} more are not shown. Reduce the links or sources."
+                )
+            diagram, size = gx_view(graph, excluded, known)
+            return (
+                graph, excluded,
+                gr.CheckboxGroup(
+                    choices=choices, value=[i for i in ids if i not in set(excluded)],
+                ),
+                diagram, size, status, "",
+            )
+
+        def gx_tick_fn(ticked, graph, excluded, known):
+            shown = {n["id"] for n in graph["nodes"]}
+            excluded = sorted((set(excluded or []) - shown) | (shown - set(ticked or [])))
+            return (excluded, *gx_view(graph, excluded, known), "")
+
+        def gx_set_all_fn(select, graph, excluded, known):
+            ids = [n["id"] for n in graph["nodes"]]
+            ticked = ids if select else []
+            return (gr.CheckboxGroup(value=ticked),
+                    *gx_tick_fn(ticked, graph, excluded, known))
+
+        def gx_send_fn(graph, excluded, strict, focus, chat_history):
+            chat_history = list(chat_history or [])
+            selected = [n for n in graph["nodes"] if n["id"] not in set(excluded or [])]
+            if not selected:
+                return chat_history, focus, "⚠ Select at least one provision first."
+            text, left_out, _ = selection_text(selected, KUZU_DIR, _MAX_GRAPH_TEXT)
+            selection_id = uuid.uuid4().hex[:8]
+            header = f"⚖ Legal graph selection #{selection_id}"
+            if strict:
+                header += (
+                    " (restricted)\nThe attorney has limited legal research to the "
+                    "provisions listed here. Do not rely on other statutes or "
+                    "regulations; say so if these do not answer the question."
+                )
+            context = f"{header}\n\n{text}"
+            if left_out:
+                listing = "\n".join(
+                    f"- {n['title']}  [{n['id']}]" for n in selected if n["id"] in left_out
+                )
+                context += (
+                    "\n\nAlso selected, but too long to include here (use "
+                    f"search_legal_graph to read them):\n{listing}"
+                )
+            names = ", ".join(short_label(n["id"], n["title"]) for n in selected[:8])
+            if len(selected) > 8:
+                names += f" and {len(selected) - 8} more"
+            chat_history.append({"role": "system", "content": context})
+            chat_history.append({
+                "role": "assistant",
+                "content": (
+                    f"_⚖ Legal graph selection attached: {names}."
+                    + (" Legal graph searches are limited to this selection." if strict else "")
+                    + " It applies until you send another selection or research plan, "
+                    "or clear the conversation._"
+                ),
+            })
+            focus = {**(focus or {}), selection_id: [n["id"] for n in selected]}
+            return chat_history, focus, "✓ Sent to the 💬 Chat tab."
+
+        _gx_source_io = dict(
+            inputs=[gx_sources, _gx_known_sources],
+            outputs=[gx_sources, _gx_known_sources],
+        )
+        demo.load(gx_sources_fn, **_gx_source_io)
+        for trigger in (gx_search_btn.click, gx_query.submit):
+            trigger(gx_search_fn, inputs=[gx_query, gx_start], outputs=[gx_start, gx_status])
+
+        _gx_build_inputs = [gx_start, gx_sources, gx_depth, _gx_excluded, _gx_known_sources]
+        _gx_build_outputs = [_gx_graph, _gx_excluded, gx_nodes, gx_diagram, gx_size,
+                             gx_status, gx_send_status]
+        for trigger in (gx_start.input, gx_sources.input, gx_depth.release):
+            trigger(gx_build_fn, inputs=_gx_build_inputs, outputs=_gx_build_outputs)
+        # Reopening the tab picks up sources added or deleted since last time
+        explorer_tab.select(gx_sources_fn, **_gx_source_io).then(
+            gx_build_fn, inputs=_gx_build_inputs, outputs=_gx_build_outputs,
+        )
+
+        _gx_tick_outputs = [_gx_excluded, gx_diagram, gx_size, gx_send_status]
+        gx_nodes.input(
+            gx_tick_fn, inputs=[gx_nodes, _gx_graph, _gx_excluded, _gx_known_sources],
+            outputs=_gx_tick_outputs,
+        )
+        for button, select in ((gx_all_btn, True), (gx_none_btn, False)):
+            button.click(
+                functools.partial(gx_set_all_fn, select),
+                inputs=[_gx_graph, _gx_excluded, _gx_known_sources],
+                outputs=[gx_nodes, *_gx_tick_outputs],
+            )
+        gx_send_btn.click(
+            gx_send_fn,
+            inputs=[_gx_graph, _gx_excluded, gx_strict, _graph_focus, chatbot],
+            outputs=[chatbot, _graph_focus, gx_send_status],
         )
 
         # ================================================================
@@ -2587,6 +2835,7 @@ if __name__ == "__main__":
         theme=gr.themes.Soft(primary_hue="slate", neutral_hue="gray"),
         css="""
             .log-box textarea { font-family: monospace; font-size: 12px; }
+            .gx-nodes { max-height: 280px; overflow-y: auto !important; }
             footer { display: none !important; }
         """,
     )
