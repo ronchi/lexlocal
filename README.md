@@ -93,6 +93,8 @@ LexLocal gives attorneys a private research assistant that can:
 | [LanceDB](https://lancedb.com) | Embedded vector database (no separate server required) |
 | [LangChain / LangGraph](https://langchain.com) | Agent orchestration and tool use |
 | [Gradio](https://gradio.app) | Web UI |
+| [LadybugDB](https://ladybugdb.com) | Embedded graph database for the legal knowledge graph |
+| [pdfplumber](https://github.com/jsvine/pdfplumber) | Footnote-aware PDF extraction |
 | [PyMuPDF](https://pymupdf.readthedocs.io) | Fast native-text PDF extraction |
 | [Docling](https://github.com/DS4SD/docling) + [EasyOCR](https://github.com/JaidedAI/EasyOCR) | OCR fallback for scanned documents |
 | [CourtListener API](https://www.courtlistener.com/api/) | Judicial opinion search and download |
@@ -101,7 +103,8 @@ LexLocal gives attorneys a private research assistant that can:
 
 ## Requirements
 
-- **Python 3.11 or higher**
+- **Python 3.12, 3.13 or 3.14** (uv downloads one if none is installed)
+- **[uv](https://docs.astral.sh/uv/)** to install and run the application
 - **[Ollama](https://ollama.com/download)** installed and running
 - Two Ollama models pulled (see Quick Start below):
   - `nomic-embed-text` — for document embedding
@@ -142,38 +145,45 @@ cd lexlocal
 
 ---
 
-### 3. Create and activate a Python virtual environment
+### 3. Install uv
+
+LexLocal uses [uv](https://docs.astral.sh/uv/) to create its Python environment and install its dependencies.
 
 **macOS / Linux:**
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
 **Windows (PowerShell):**
 ```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
-> **Windows note:** If you see an error about script execution being disabled, run this first:
-> `Set-ExecutionPolicy RemoteSigned -Scope CurrentUser`
+Open a new terminal afterwards so that the `uv` command is found.
 
 ---
 
 ### 4. Install dependencies
 
+From the `lexlocal` folder:
+
 ```bash
-pip install -r requirements.txt
+uv sync
 ```
 
-This step takes 5–15 minutes the first time.
+This creates the environment in `.venv/` and installs the exact versions recorded in `uv.lock`. It takes several minutes the first time. There is no environment to activate. On macOS and Linux, `./setup.sh` does the same thing.
 
-> **Linux note:** If EasyOCR fails to install due to CUDA errors, install the CPU-only version of PyTorch first:
+uv uses a suitable Python already on your machine and downloads one if there is none. If the **Browse** button does not open a folder picker with a downloaded Python, type the folder path instead, or install Python from your operating system or [python.org](https://www.python.org/downloads/), delete `.venv`, and run `uv sync` again.
+
+> **Linux without an NVIDIA GPU:** to replace the default PyTorch with the much smaller CPU-only build:
 > ```bash
-> pip install torch --index-url https://download.pytorch.org/whl/cpu
-> pip install -r requirements.txt
+> uv pip install --reinstall torch==2.12.0 torchvision==0.27.0 --index-url https://download.pytorch.org/whl/cpu
 > ```
+> Then start the app with `uv run --no-sync app.py`, so that uv leaves the replacement in place.
+
+> **Using pip instead:** `requirements.txt` lists the same locked versions, for `python -m pip install -r requirements.txt` inside a virtual environment you create yourself.
+
+> **Intel Macs:** the locked version of PyTorch is not published for Intel Macs, so this installation requires Apple Silicon.
 
 ---
 
@@ -181,12 +191,12 @@ This step takes 5–15 minutes the first time.
 
 **For personal use (this machine only):**
 ```bash
-python app.py
+uv run app.py
 ```
 
 **To share with colleagues on the same office network:**
 ```bash
-python app.py --lan
+uv run app.py --lan
 ```
 
 Then open your browser and go to: **http://localhost:7860**
@@ -226,6 +236,7 @@ Wants=ollama.service
 Type=simple
 User=youruser
 WorkingDirectory=/path/to/lexlocal
+# Run `uv sync` in the folder first, and again after each update
 ExecStart=/path/to/lexlocal/.venv/bin/python app.py --lan --port 7860
 Restart=always
 RestartSec=10

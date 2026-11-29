@@ -9,9 +9,9 @@ generation) so that the user can "chat" with their documents with a
 language interface.  This application uses Ollama and models that are 
 downloaded via Ollama.
 
-    Run with:  python app.py
+    Run with:  uv run app.py
 
-    For LAN access, run with:  python app.py --lan
+    For LAN access, run with:  uv run app.py --lan
 
 Copyright, 2026 by Ronald L. Chichester
 
@@ -510,7 +510,7 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                     "The app is only accessible on *this machine*. "
                     "To allow other devices on the network to connect, "
                     "restart with:  \n"
-                    "`python app.py --lan`"
+                    "`uv run app.py --lan`"
                 )
             with gr.Row():
                 local_url_box = gr.Textbox(
@@ -1064,7 +1064,7 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             if lan_mode:
                 note = "✅ LAN mode active — share the URL above with colleagues."
             else:
-                note = "⚠️ LAN mode not active — restart with `python app.py --lan` to allow sharing with colleagues on your Local Area Network."
+                note = "⚠️ LAN mode not active — restart with `uv run app.py --lan` to allow sharing with colleagues on your Local Area Network."
             return local, note
 
         refresh_url_btn.click(_get_urls, outputs=[local_url_box, share_note])

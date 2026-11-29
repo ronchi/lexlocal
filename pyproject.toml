@@ -1,0 +1,45 @@
+[project]
+name = "lexlocal"
+version = "0.1.0"
+description = "A private, locally-running legal research and drafting assistant"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12,<3.15"
+dependencies = [
+    "llama-index>=0.10.0",
+    "llama-index-core>=0.10.0",
+    "llama-index-llms-ollama>=0.1.0",
+    "llama-index-embeddings-ollama>=0.1.0",
+    "llama-index-vector-stores-lancedb>=0.1.0",
+    "llama-index-readers-file>=0.1.0",
+    "langchain>=0.2.0",
+    "langchain-core>=0.2.0",
+    "langchain-ollama>=0.1.0",
+    "langchain-community>=0.2.0",
+    "langgraph>=0.1.0",
+    "lancedb>=0.6.0",
+    "docling>=1.0.0",
+    "python-docx>=1.0.0",
+    "openpyxl>=3.1.0",
+    "odfpy>=1.4.0",
+    "pymupdf>=1.23.0",  # fast native-text extraction from PDFs
+    "easyocr>=1.7.0",  # OCR fallback for scanned PDFs
+    "numpy>=1.24",
+    "pdfplumber>=0.10.0,<0.11.11",  # footnote-aware extraction; 0.11.11 needs Pillow 13, which Gradio rejects
+    "pillow<13",
+    "markdown-it-py>=3.0.0",  # Markdown structure and link metadata
+    "ladybug>=0.23.0",  # legal knowledge graph (successor to the archived Kuzu project)
+    "beautifulsoup4>=4.12.0",
+    "lxml>=5.0.0",
+    "gradio>=4.0.0",
+    "pandas>=2.0.0",
+    "httpx>=0.25.0",
+    "pydantic>=2.0.0",
+]
+
+[tool.uv]
+# LexLocal is an application run from this folder, not an installable package
+package = false
+# Prefer an installed Python (Homebrew, python.org, distribution packages): its
+# Tk works with the Browse button, which fails on some uv-downloaded builds
+python-preference = "system"

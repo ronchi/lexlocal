@@ -46,7 +46,7 @@ _file_handler.setFormatter(logging.Formatter("%(asctime)s  %(message)s", "%Y-%m-
 logger = logging.getLogger("atj.ingestion")
 logger.setLevel(logging.DEBUG)
 logger.addHandler(_file_handler)
-# Also echo to stderr so `python app.py` terminal shows progress
+# Also echo to stderr so `uv run app.py` terminal shows progress
 _stderr_handler = logging.StreamHandler()
 _stderr_handler.setFormatter(logging.Formatter("%(message)s"))
 logger.addHandler(_stderr_handler)
