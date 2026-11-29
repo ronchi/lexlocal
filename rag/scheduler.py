@@ -266,6 +266,7 @@ def _exec_reindex(job: dict, cb: Callable | None) -> None:
         settings["embed_model"], settings["ollama_base"],
         progress_cb=lambda m: _log(m, cb),
         force_full=force_full,
+        extensions=registry[kb_name].get("extensions"),
     )
 
 
@@ -335,6 +336,7 @@ def _exec_cl_fetch(job: dict, cb: Callable | None) -> None:
         settings["embed_model"], settings["ollama_base"],
         progress_cb=lambda m: _log(m, cb),
         force_full=False,
+        extensions=load_registry().get(kb_name, {}).get("extensions"),
     )
 
 

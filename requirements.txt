@@ -22,6 +22,14 @@ openpyxl>=3.1.0
 odfpy>=1.4.0
 pymupdf>=1.23.0        # fast native-text extraction from PDFs
 easyocr>=1.7.0         # better OCR fallback for scanned PDFs
+pdfplumber>=0.10.0,<0.11.11  # footnote-aware PDF extraction (0.11.11 needs Pillow 13, which Gradio rejects)
+pillow<13
+markdown-it-py>=3.0.0  # Markdown structure and link metadata
+
+# Legal knowledge graph (successor to the archived Kuzu project)
+ladybug>=0.23.0
+beautifulsoup4>=4.12.0
+lxml>=5.0.0
 
 # UI
 gradio>=4.0.0

@@ -1,6 +1,8 @@
 """Document ingestion: Docling for PDFs, LlamaIndex readers for Office docs."""
 
 import json
+import re
+import statistics
 import sys
 import hashlib
 import logging
@@ -107,6 +109,103 @@ def _extract_pdf_easyocr(path: Path, log: callable) -> str:
     return "\n\n".join(all_text)
 
 
+# ── Footnote-aware extraction (pdfplumber) ────────────────────────────────────
+
+# A word is footnote text when it starts in the bottom 20 % of the page AND its
+# font is no more than 80 % of the page's median font size.
+_FOOTNOTE_ZONE = 0.80
+_FOOTNOTE_SIZE_RATIO = 0.80
+# Re-extract with pdfplumber when at least this share of pages has footnotes
+_FOOTNOTE_PAGE_SHARE = 0.10
+
+
+def _has_footnote_candidates(path: Path) -> bool:
+    """
+    Cheap PyMuPDF pre-check using the same position/size rule.  pdfplumber is
+    many times slower, so it only runs on PDFs that could plausibly qualify.
+    """
+    import fitz
+    with fitz.open(str(path)) as doc:
+        hits, total = 0, len(doc)
+        for page in doc:
+            spans = [
+                s
+                for block in page.get_text("dict")["blocks"]
+                for line in block.get("lines", [])
+                for s in line["spans"]
+                if s["text"].strip()
+            ]
+            if not spans:
+                continue
+            sizes = [s["size"] for s in spans for _ in s["text"].split()]
+            limit = statistics.median(sizes) * _FOOTNOTE_SIZE_RATIO
+            zone = page.rect.height * _FOOTNOTE_ZONE
+            if any(s["bbox"][1] >= zone and s["size"] <= limit for s in spans):
+                hits += 1
+    return total > 0 and hits / total >= _FOOTNOTE_PAGE_SHARE
+
+
+def _split_page_words(page) -> tuple[list[dict], list[dict]]:
+    """Return (body_words, footnote_words) for one pdfplumber page."""
+    words = page.extract_words(
+        keep_blank_chars=False, use_text_flow=True, extra_attrs=["size"],
+    )
+    sizes = [w["size"] for w in words if w.get("size")]
+    if not sizes:
+        return words, []
+    average = sum(sizes) / len(sizes)
+    limit = statistics.median(sizes) * _FOOTNOTE_SIZE_RATIO
+    zone = page.height * _FOOTNOTE_ZONE
+    body, notes = [], []
+    for w in words:
+        is_note = w["top"] >= zone and (w.get("size") or average) <= limit
+        (notes if is_note else body).append(w)
+    return body, notes
+
+
+def _words_to_text(words: list[dict]) -> str:
+    """Join words in reading order, breaking lines where the baseline moves."""
+    lines: list[list[str]] = []
+    last = None
+    for w in words:
+        # Vertical overlap keeps superscript footnote markers on their line
+        if last is None or w["top"] >= last["bottom"] - 1 or w["bottom"] <= last["top"] + 1:
+            lines.append([])
+        lines[-1].append(w["text"])
+        last = w
+    return "\n".join(" ".join(line) for line in lines)
+
+
+def _count_footnote_pages(path: Path) -> tuple[int, int]:
+    """Return (pages_with_footnotes, total_pages) as seen by pdfplumber."""
+    import pdfplumber
+    with pdfplumber.open(path) as pdf:
+        hits = 0
+        for page in pdf.pages:
+            if _split_page_words(page)[1]:
+                hits += 1
+            page.close()  # release the per-page cache on long documents
+        return hits, len(pdf.pages)
+
+
+def _extract_pdf_pdfplumber(path: Path) -> str:
+    """
+    Page-by-page extraction that separates footnotes from the main body and
+    appends them under a "--- Footnotes ---" separator on each page.
+    """
+    import pdfplumber
+    pages: list[str] = []
+    with pdfplumber.open(path) as pdf:
+        for page_num, page in enumerate(pdf.pages, 1):
+            body, notes = _split_page_words(page)
+            parts = [f"[Page {page_num}]", _words_to_text(body)]
+            if notes:
+                parts += ["--- Footnotes ---", _words_to_text(notes)]
+            pages.append("\n".join(parts))
+            page.close()
+    return "\n\n".join(pages)
+
+
 def _extract_pdf_docling(path: Path) -> str:
     """
     Use Docling as the primary structured-extraction path (handles tables,
@@ -120,8 +219,10 @@ def _extract_pdf_docling(path: Path) -> str:
 
 def _load_pdf(path: Path, log: callable) -> str:
     """
-    Three-stage PDF extraction:
+    Staged PDF extraction:
       1. PyMuPDF  — instant; works for any PDF with an embedded text layer.
+         If footnotes appear on ≥10 % of pages, pdfplumber re-extracts the
+         file so footnotes are separated and labelled.
       2. Docling   — structured extraction with RapidOCR for scans.
       3. EasyOCR  — higher-accuracy OCR fallback when Docling yields nothing.
 
@@ -158,6 +259,17 @@ def _load_pdf(path: Path, log: callable) -> str:
     # Stage 1: native text layer
     text = _extract_pdf_native(path)
     if text.strip():
+        try:
+            if _has_footnote_candidates(path):
+                hits, total = _count_footnote_pages(path)
+                if total and hits / total >= _FOOTNOTE_PAGE_SHARE:
+                    log(f"    Footnotes on {hits}/{total} page(s) — using pdfplumber…")
+                    detailed = _extract_pdf_pdfplumber(path)
+                    if detailed.strip():
+                        log("    ✓ Footnote-aware extraction succeeded.")
+                        return detailed
+        except Exception as exc:
+            log(f"    ⚠ Footnote extraction failed ({exc}); using PyMuPDF text.")
         log(f"    ✓ Native text layer found (PyMuPDF).")
         return text
 
@@ -189,13 +301,179 @@ def _load_pdf(path: Path, log: callable) -> str:
     return ""
 
 
+# ── Word documents ────────────────────────────────────────────────────────────
+
+def _docx_paragraph_text(p_element) -> str:
+    """
+    Text of one <w:p>, as it reads with all tracked changes accepted: runs
+    inside <w:ins> are included; deleted and moved-away runs are skipped.
+    Footnote and endnote references become [^n] / [^en] markers.
+    """
+    from docx.oxml.ns import qn
+    skip = {
+        qn("w:del"), qn("w:moveFrom"),
+        "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback",
+    }
+    out: list[str] = []
+
+    def walk(element) -> None:
+        for child in element:
+            tag = child.tag
+            if tag in skip:
+                continue
+            if tag == qn("w:t"):
+                out.append(child.text or "")
+            elif tag == qn("w:tab") and element.tag == qn("w:r"):
+                out.append("\t")
+            elif tag in (qn("w:br"), qn("w:cr")):
+                out.append("\n")
+            elif tag == qn("w:noBreakHyphen"):
+                out.append("-")
+            elif tag == qn("w:footnoteReference"):
+                out.append(f"[^{child.get(qn('w:id'))}]")
+            elif tag == qn("w:endnoteReference"):
+                out.append(f"[^e{child.get(qn('w:id'))}]")
+            else:
+                walk(child)
+
+    walk(p_element)
+    return "".join(out)
+
+
+def _docx_notes(doc, kind: str) -> list[str]:
+    """Return formatted footnotes or endnotes (*kind* is 'footnote'/'endnote')."""
+    from docx.opc.constants import RELATIONSHIP_TYPE as RT
+    from docx.oxml import parse_xml
+    from docx.oxml.ns import qn
+
+    reltype = RT.FOOTNOTES if kind == "footnote" else RT.ENDNOTES
+    prefix = "" if kind == "footnote" else "e"
+    notes: list[str] = []
+    for rel in doc.part.rels.values():
+        if rel.reltype != reltype or rel.is_external:
+            continue
+        root = parse_xml(rel.target_part.blob)
+        for note in root.findall(qn(f"w:{kind}")):
+            # Word stores separator lines as typed pseudo-notes; skip them
+            if note.get(qn("w:type")) not in (None, "normal"):
+                continue
+            text = " ".join(
+                t for t in (
+                    _docx_paragraph_text(p).strip()
+                    for p in note.iter(qn("w:p"))
+                ) if t
+            )
+            if text:
+                notes.append(f"[^{prefix}{note.get(qn('w:id'))}] {text}")
+    return notes
+
+
+def _load_docx(path: Path) -> str:
+    from docx import Document as DocxDoc
+    doc = DocxDoc(str(path))
+    lines: list[str] = []
+    for p in doc.paragraphs:
+        text = _docx_paragraph_text(p._p)
+        if not text.strip():
+            continue
+        style = (p.style.name if p.style is not None else "") or ""
+        heading = re.match(r"Heading (\d)", style)
+        if heading:
+            text = "#" * min(int(heading.group(1)), 3) + " " + text.strip()
+        elif style == "Title":
+            text = "# " + text.strip()
+        lines.append(text)
+    for kind, label in (("footnote", "Footnotes"), ("endnote", "Endnotes")):
+        notes = _docx_notes(doc, kind)
+        if notes:
+            lines += [f"\n--- {label} ---", *notes]
+    return "\n".join(lines)
+
+
+# ── Markdown ──────────────────────────────────────────────────────────────────
+
+# Metadata keys added to Markdown chunks
+MD_METADATA_KEYS = ("section_heading", "internal_links", "external_links")
+
+_HTML_TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>|<!--.*?-->", re.DOTALL)
+_WIKILINK_RE = re.compile(r"\[\[([^\[\]\n|]+)(?:\|[^\[\]\n]*)?\]\]")
+
+
+def _load_markdown_sections(path: Path) -> list[tuple[str, str]]:
+    """
+    Split a Markdown file at its headings.  Returns [(section_heading, text)].
+    HTML tags inside fenced code blocks are removed.  A heading with no body of
+    its own is kept with the section that follows it.
+    """
+    from markdown_it import MarkdownIt
+
+    source = path.read_text(encoding="utf-8", errors="replace")
+    lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    tokens = MarkdownIt("commonmark").parse("\n".join(lines))
+
+    for tok in tokens:
+        if tok.type == "fence" and tok.map:
+            start, end = tok.map
+            for i in range(start + 1, min(end, len(lines))):
+                lines[i] = _HTML_TAG_RE.sub("", lines[i])
+
+    headings = [
+        (tok.map[0], tok.map[1], tokens[i + 1].content.strip())
+        for i, tok in enumerate(tokens)
+        if tok.type == "heading_open" and tok.map and tok.level == 0
+    ]
+
+    sections: list[tuple[str, str]] = []
+    first = headings[0][0] if headings else len(lines)
+    pending = "\n".join(lines[:first]).strip()
+    if headings:
+        for n, (start, body_start, title) in enumerate(headings):
+            end = headings[n + 1][0] if n + 1 < len(headings) else len(lines)
+            if pending and not sections and not pending.startswith("#"):
+                sections.append(("", pending))
+                pending = ""
+            chunk = "\n".join(lines[start:end]).strip()
+            text = f"{pending}\n\n{chunk}".strip()
+            has_body = any(l.strip() for l in lines[body_start:end])
+            if has_body or n + 1 == len(headings):
+                sections.append((title, text))
+                pending = ""
+            else:
+                pending = text
+    elif pending:
+        sections.append(("", pending))
+    return sections
+
+
+def _markdown_links(text: str) -> tuple[list[str], list[str]]:
+    """Return (internal_links, external_links) found in a piece of Markdown."""
+    from markdown_it import MarkdownIt
+
+    internal: list[str] = []
+    external: list[str] = []
+    for tok in MarkdownIt("commonmark").parse(text):
+        if tok.type != "inline":
+            continue
+        for child in tok.children or []:
+            if child.type == "link_open":
+                href = str(child.attrGet("href") or "")
+                if re.match(r"(?i)^([a-z][a-z0-9+.\-]*:|//)", href):
+                    external.append(href)
+                elif href:
+                    internal.append(href)
+        # Wikilinks are not CommonMark; scan text with code spans excluded
+        plain = "".join(
+            c.content for c in tok.children or [] if c.type == "text"
+        )
+        internal.extend(m.strip() for m in _WIKILINK_RE.findall(plain))
+    return list(dict.fromkeys(internal)), list(dict.fromkeys(external))
+
+
 def _load_office_doc(path: Path) -> str:
-    """Extract text from DOCX, XLSX, ODT."""
+    """Extract text from DOCX, XLSX, ODT, TXT and Markdown."""
     suffix = path.suffix.lower()
     if suffix == ".docx":
-        from docx import Document as DocxDoc
-        doc = DocxDoc(str(path))
-        return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+        return _load_docx(path)
     if suffix == ".xlsx":
         import openpyxl
         wb = openpyxl.load_workbook(str(path), data_only=True)
@@ -214,7 +492,9 @@ def _load_office_doc(path: Path) -> str:
         doc = odf_load(str(path))
         texts = [teletype.extractText(p) for p in doc.getElementsByType(P)]
         return "\n".join(t for t in texts if t.strip())
-    if suffix in {".txt", ".md"}:
+    if suffix == ".md":
+        return "\n\n".join(text for _, text in _load_markdown_sections(path))
+    if suffix == ".txt":
         return path.read_text(errors="replace")
     return ""
 
@@ -316,6 +596,44 @@ def _delete_nodes_for_files(
         return 0
 
 
+def _apply_markdown_metadata(db, table_name: str, nodes: list, log) -> None:
+    """
+    Give every chunk the same Markdown metadata fields.
+
+    LanceDB fixes the metadata schema when a table is created.  New tables get
+    the three fields on every row (empty for non-Markdown files).  Tables built
+    by earlier versions lack them, and appending extra fields would fail, so
+    they are left off until the KB is fully re-indexed.
+    """
+    supported = True
+    if table_name in db.table_names():
+        schema = db.open_table(table_name).schema
+        fields = {f.name for f in schema.field("metadata").type}
+        supported = set(MD_METADATA_KEYS) <= fields
+
+    skipped_markdown = False
+    for node in nodes:
+        is_markdown = node.metadata.get("filename", "").lower().endswith(".md")
+        if not supported:
+            skipped_markdown = skipped_markdown or is_markdown
+            for key in MD_METADATA_KEYS:
+                node.metadata.pop(key, None)
+            continue
+        internal, external = (
+            _markdown_links(node.get_content(metadata_mode="none"))
+            if is_markdown else ([], [])
+        )
+        node.metadata.setdefault("section_heading", "")
+        node.metadata["internal_links"] = "; ".join(internal)
+        node.metadata["external_links"] = "; ".join(external)
+        node.excluded_embed_metadata_keys = list(MD_METADATA_KEYS)
+        node.excluded_llm_metadata_keys = list(MD_METADATA_KEYS)
+
+    if skipped_markdown:
+        log("   ⚠ This KB was indexed by an earlier version: Markdown heading/link "
+            "metadata is not stored until you run a full re-index.")
+
+
 # ── Main entry point ──────────────────────────────────────────────────────────
 
 def ingest_folder(
@@ -325,6 +643,7 @@ def ingest_folder(
     ollama_base: str = DEFAULT_OLLAMA_BASE,
     progress_cb: Callable[[str], None] | None = None,
     force_full: bool = False,
+    extensions: set[str] | None = None,
 ) -> int:
     """
     Ingest all supported documents in *folder* into a LanceDB table for *kb_name*.
@@ -341,6 +660,12 @@ def ingest_folder(
     ────────────────────────────────────
     Drops the LanceDB table and re-indexes every file from scratch.
     Use this when you switch embedding models or need a guaranteed clean state.
+
+    File-type filter
+    ────────────────
+    *extensions* limits which file types are (re-)indexed; None means all
+    supported types.  Already-indexed files of an unselected type are left in
+    the index as they are; only files gone from the folder are pruned.
 
     Returns the total number of documents now indexed in the KB
     (unchanged + newly indexed).
@@ -361,10 +686,17 @@ def ingest_folder(
         log(msg)
         raise FileNotFoundError(msg)
 
-    all_files = sorted(
+    selected = (
+        SUPPORTED_EXTENSIONS if extensions is None
+        else SUPPORTED_EXTENSIONS & {e.lower() for e in extensions}
+    )
+    supported_files = sorted(
         f for f in folder_path.rglob("*")
         if f.is_file() and f.suffix.lower() in SUPPORTED_EXTENSIONS
     )
+    all_files = [f for f in supported_files if f.suffix.lower() in selected]
+    if selected != SUPPORTED_EXTENSIONS:
+        log(f"File-type filter: {', '.join(sorted(selected)) or '(none)'}")
     if not all_files:
         msg = f"✗ No supported documents found in {folder}"
         log(msg)
@@ -393,8 +725,10 @@ def ingest_folder(
     # rather than bare filenames.  This avoids false cache-hits when two files in
     # different sub-folders share the same name (e.g. motions/cover.pdf and
     # exhibits/cover.pdf would both have been keyed as "cover.pdf" before).
+    # Built from every supported file, so that filtering a type out never counts
+    # as deleting it.
     folder_rel_paths = {
-        str(f.relative_to(folder_path)) for f in all_files
+        str(f.relative_to(folder_path)) for f in supported_files
     }
     file_hashes = {
         str(f.relative_to(folder_path)): _file_hash(f) for f in all_files
@@ -423,6 +757,12 @@ def ingest_folder(
 
     files_to_process = new_files + changed_files
 
+    # Indexed files still on disk but excluded by the filter stay in the KB
+    kept_names: set[str] = {
+        rel for rel in existing_index
+        if rel in folder_rel_paths and rel not in file_hashes
+    }
+
     log(
         f"Delta: {len(new_files)} new  |  {len(changed_files)} changed  |  "
         f"{len(unchanged_names)} unchanged  |  {len(deleted_names)} removed"
@@ -430,7 +770,7 @@ def ingest_folder(
 
     # ── Early exit when nothing has changed ───────────────────────────────────
     if not files_to_process and not deleted_names:
-        total_docs = len(unchanged_names)
+        total_docs = len(unchanged_names) + len(kept_names)
         log(f"\n✓ Nothing to do — all {total_docs} document(s) are already up to date.")
         mark_kb_indexed(kb_name, total_docs)
         log("=== Ingestion complete (no changes) ===")
@@ -444,7 +784,7 @@ def ingest_folder(
 
     if not files_to_process:
         # Only deletions — nothing left to embed
-        total_docs = len(unchanged_names)
+        total_docs = len(unchanged_names) + len(kept_names)
         log(f"\n✓ Done — pruned {len(deleted_names)} removed file(s). "
             f"{total_docs} document(s) remain in KB.")
         mark_kb_indexed(kb_name, total_docs)
@@ -491,6 +831,7 @@ def ingest_folder(
     log(f"\n── Phase 1: Extracting text from {len(files_to_process)} file(s)…")
     documents: list[Document] = []
     errors:    list[str]      = []
+    extracted_files = 0
 
     for i, file_path in enumerate(files_to_process, 1):
         rel  = str(file_path.relative_to(folder_path))
@@ -505,8 +846,12 @@ def ingest_folder(
         file_start = time.monotonic()
         try:
             suffix = file_path.suffix.lower()
+            sections: list[tuple[str, str]] | None = None
             if suffix == ".pdf":
                 text = _load_pdf(file_path, log)
+            elif suffix == ".md":
+                sections = _load_markdown_sections(file_path)
+                text = "\n\n".join(t for _, t in sections)
             else:
                 text = _load_office_doc(file_path)
 
@@ -519,15 +864,25 @@ def ingest_folder(
 
             log(f"  ✓ Extracted {len(text.split()):,} words in {file_secs:.1f}s")
 
-            documents.append(Document(
-                text=text,
-                metadata={
-                    "source":    str(file_path),
-                    "filename":  rel,            # relative path — unambiguous across sub-folders
-                    "kb_name":   kb_name,
-                    "file_hash": file_hashes[rel],
-                },
-            ))
+            base_meta = {
+                "source":    str(file_path),
+                "filename":  rel,            # relative path — unambiguous across sub-folders
+                "kb_name":   kb_name,
+                "file_hash": file_hashes[rel],
+            }
+            # Markdown becomes one Document per section so each chunk can carry
+            # its heading; every other type is a single Document.
+            for heading, part in (sections if sections is not None else [(None, text)]):
+                meta = dict(base_meta)
+                if heading is not None:
+                    meta["section_heading"] = heading
+                documents.append(Document(
+                    text=part,
+                    metadata=meta,
+                    excluded_embed_metadata_keys=list(MD_METADATA_KEYS),
+                    excluded_llm_metadata_keys=list(MD_METADATA_KEYS),
+                ))
+            extracted_files += 1
         except Exception as exc:
             file_secs = time.monotonic() - file_start
             msg = f"  ✗ Error on {rel} ({file_secs:.1f}s): {exc}"
@@ -542,8 +897,9 @@ def ingest_folder(
         raise ValueError(msg)
 
     # ── Phase 2: Chunk ─────────────────────────────────────────────────────────
-    log(f"\n── Phase 2: Chunking {len(documents)} document(s)…")
+    log(f"\n── Phase 2: Chunking {extracted_files} document(s)…")
     nodes = splitter.get_nodes_from_documents(documents, show_progress=False)
+    _apply_markdown_metadata(db, table_name, nodes, log)
     total_chunks = len(nodes)
     log(f"   {total_chunks} chunks created (chunk_size={CHUNK_SIZE}, overlap={CHUNK_OVERLAP})")
 
@@ -609,11 +965,12 @@ def ingest_folder(
     log(f"   ✓ Stored in {time.monotonic() - store_start:.1f}s")
 
     total_secs  = time.monotonic() - start_time
-    total_docs  = len(unchanged_names) + len(documents)
+    # A changed file that failed extraction was pruned above, so it is not counted
+    total_docs  = len(unchanged_names) + len(kept_names) + extracted_files
     mark_kb_indexed(kb_name, total_docs)
 
     summary = (
-        f"\n✓ Done!  {len(documents)} new/updated document(s) indexed"
+        f"\n✓ Done!  {extracted_files} new/updated document(s) indexed"
         f"  ({len(unchanged_names)} unchanged, skipped)."
         f"\n   KB '{kb_name}' now contains {total_docs} document(s)."
         f"\n   Total time: {total_secs:.0f}s ({total_secs/60:.1f} min)."

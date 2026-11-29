@@ -17,6 +17,10 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from config import LANCEDB_DIR, DEFAULT_OLLAMA_BASE, DEFAULT_EMBED_MODEL, kb_table_name
 
 TOP_K = 6
+MAX_CONTEXT_CHARS = 12_000
+# Share of the context reserved for graph provisions when both sources compete
+_GRAPH_SHARE = 0.5
+_MAX_PROVISION_CHARS = 3_000
 
 
 def _get_index(kb_name: str, embed_model: str, ollama_base: str) -> VectorStoreIndex:
@@ -90,3 +94,76 @@ def retrieve(
         )
 
     return "\n\n".join(sections) if sections else "No relevant content found."
+
+
+def retrieve_with_graph(
+    query: str,
+    kb_names: Sequence[str],
+    embed_model: str = DEFAULT_EMBED_MODEL,
+    ollama_base: str = DEFAULT_OLLAMA_BASE,
+    graph_hops: int = 2,
+    top_k: int = TOP_K,
+) -> str:
+    """
+    Vector retrieval enriched from the legal graph.
+
+    Provisions cited in the query or in any retrieved chunk are looked up in the
+    graph and appended after the vector chunks, one entry per provision.
+    graph_hops=0 disables the graph; above 1, more distantly related provisions
+    are also listed.  The result is at most MAX_CONTEXT_CHARS long.
+    """
+    from config import KUZU_DIR
+    from graph.citations import extract_citations, provision_id
+    from graph.doc_citations import known_cfr_parts
+    from graph.query import get_provision_text, traverse_from_provision
+
+    vector_text = retrieve(query, kb_names, embed_model, ollama_base, top_k)
+    if graph_hops < 1:
+        return vector_text[:MAX_CONTEXT_CHARS]
+
+    sections: list[str] = []
+    try:
+        known = known_cfr_parts()
+        # The query's own citations come first, then each chunk's in rank order
+        chunks = [query, *vector_text.split("--- [Source ")]
+        ids = dict.fromkeys(
+            provision_id(*citation)
+            for chunk in chunks
+            for citation in extract_citations(chunk, known_parts=known)
+        )
+        used = 0
+        budget = max(
+            int(MAX_CONTEXT_CHARS * _GRAPH_SHARE),
+            MAX_CONTEXT_CHARS - len(vector_text),
+        )
+        for pid in ids:
+            if used >= budget:
+                break
+            text = get_provision_text(pid, KUZU_DIR)
+            if not text:
+                continue
+            if len(text) > _MAX_PROVISION_CHARS:
+                text = text[:_MAX_PROVISION_CHARS] + " […]"
+            if graph_hops > 1:
+                related = [
+                    n["label"] + f" [{n['id']}]"
+                    for n in traverse_from_provision(pid, graph_hops, KUZU_DIR)["nodes"]
+                    if n["depth"] > 1 and n["kind"] == "Provision"
+                ][:10]
+                if related:
+                    text += "\nFurther related: " + "; ".join(related)
+            section = f"--- [Legal graph: {pid}] ---\n{text}"
+            sections.append(section)
+            used += len(section) + 2
+    except Exception as exc:
+        sections.append(f"[Legal graph unavailable: {exc}]")
+
+    if not sections:
+        return vector_text[:MAX_CONTEXT_CHARS]
+    graph_text = "\n\n".join(sections)
+    graph_text = graph_text[:max(
+        int(MAX_CONTEXT_CHARS * _GRAPH_SHARE),
+        MAX_CONTEXT_CHARS - len(vector_text) - 2,
+    )]
+    vector_room = MAX_CONTEXT_CHARS - len(graph_text) - 2
+    return f"{vector_text[:vector_room]}\n\n{graph_text}"

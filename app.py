@@ -32,6 +32,7 @@ from pathlib import Path
 
 import gradio as gr
 import httpx
+import pandas as pd
 
 # Set after demo.launch() so URL-display handlers can read live URLs.
 _demo_ref: gr.Blocks | None = None
@@ -217,8 +218,19 @@ from config import (
     rename_kb,
     load_settings,
     save_settings,
+    set_kb_extensions,
+    load_graph_registry,
+    KUZU_DIR,
 )
 from agents.legal_agent import run_agent
+from agents.mind_map import (
+    PlanError,
+    generate_mind_map,
+    list_plans,
+    load_plan,
+    mind_map_to_task_list,
+    save_plan,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -262,6 +274,120 @@ def _kb_choices(registry: dict) -> list[str]:
     return [name for name, info in registry.items() if info.get("indexed")]
 
 
+# File-type filter shown on the Knowledge Bases tab
+_FILE_TYPES = [
+    ("PDF", ".pdf"),
+    ("Word (.docx)", ".docx"),
+    ("Markdown (.md)", ".md"),
+    ("Excel (.xlsx)", ".xlsx"),
+    ("OpenDocument (.odt)", ".odt"),
+    ("Text (.txt)", ".txt"),
+]
+_DEFAULT_FILE_TYPES = [".pdf", ".docx", ".md", ".txt"]
+
+
+# ---------------------------------------------------------------------------
+# Legal graph and research planner helpers
+# ---------------------------------------------------------------------------
+
+def _graph_status_rows() -> list[list]:
+    return [
+        [key, entry.get("count", 0), str(entry.get("ingested_at", "")).replace("T", " ")]
+        for key, entry in sorted(load_graph_registry().items())
+    ]
+
+
+def _parse_numbers(text: str) -> list[int]:
+    """Parse "26, 49" into [26, 49].  Raises ValueError on anything else."""
+    items = [t for t in (text or "").replace(";", ",").replace(" ", ",").split(",") if t]
+    if not all(t.isdigit() and int(t) > 0 for t in items):
+        raise ValueError("Enter positive whole numbers separated by commas.")
+    return list(dict.fromkeys(int(t) for t in items))
+
+
+def _stream_job(job):
+    """
+    Run job(log) in a background thread and yield the growing log text, the
+    same way ingestion is streamed.
+    """
+    log_q: queue.Queue[str | None] = queue.Queue()
+
+    def worker():
+        try:
+            job(log_q.put)
+        except Exception as exc:
+            log_q.put(f"✗ Failed: {exc}")
+        finally:
+            log_q.put(None)
+
+    threading.Thread(target=worker, daemon=True).start()
+    lines: list[str] = []
+    while True:
+        try:
+            msg = log_q.get(timeout=2)
+        except queue.Empty:
+            yield "\n".join(lines) + "\n⏳ working…"
+            continue
+        if msg is None:
+            break
+        lines.append(msg)
+        yield "\n".join(lines)
+    yield "\n".join(lines) + "\n\n✅ Finished."
+
+
+# Gradio's virtual table keeps the old number of visible rows after an update
+# until it is scrolled.  Run this after changing a table's contents.
+_REDRAW_TABLES_JS = """
+() => { for (const ms of [100, 600]) setTimeout(() => document
+    .querySelectorAll('.virtual-table-viewport')
+    .forEach(v => v.dispatchEvent(new Event('scroll'))), ms); }
+"""
+
+_PLAN_COLUMNS = ["ID", "Task", "Depth", "Include"]
+# Longest research context handed to the model from the Chat tab
+_MAX_CHAT_CONTEXT = 12_000
+
+
+def _plan_frame(tasks: list[dict]) -> pd.DataFrame:
+    return pd.DataFrame(
+        [[t["id"], t["label"], int(t["depth"]), bool(t.get("include", True))] for t in tasks],
+        columns=_PLAN_COLUMNS,
+    )
+
+
+def _plan_rows(frame, default_depth: int) -> list[dict]:
+    """Read the (possibly hand-edited) plan editor back into task dicts."""
+    from agents.mind_map import clamp_depth
+    tasks = []
+    if frame is None:
+        return tasks
+    for index, row in enumerate(frame.itertuples(index=False), 1):
+        task_id, label, depth, include = list(row)[:4]
+        label = "" if pd.isna(label) else str(label).strip()
+        if not label:
+            continue
+        if isinstance(include, str):
+            include = include.strip().lower() in ("true", "1", "yes", "y")
+        tasks.append({
+            "id": f"row{index}" if pd.isna(task_id) or not str(task_id).strip() else str(task_id),
+            "label": label,
+            "depth": clamp_depth(depth, int(default_depth)),
+            "include": bool(include) and not pd.isna(include),
+        })
+    return tasks
+
+
+def _message_text(content) -> str:
+    """Text of a chat message, which Gradio may return as a list of parts."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        return str(content.get("text", ""))
+    if isinstance(content, list):
+        return "".join(_message_text(part) for part in content)
+    return ""
+
+
 # ---------------------------------------------------------------------------
 # Ingestion thread
 # ---------------------------------------------------------------------------
@@ -277,6 +403,7 @@ def _ingest_streaming(
     """Run ingestion in a background thread; push each log line onto log_q.
     Puts None as a sentinel when done."""
     from rag.ingestion import ingest_folder
+    extensions = load_registry().get(kb_name, {}).get("extensions")
 
     def cb(msg: str):
         log_q.put(msg)
@@ -284,7 +411,7 @@ def _ingest_streaming(
     try:
         ingest_folder(
             kb_name, folder, embed_model, ollama_base,
-            progress_cb=cb, force_full=force_full,
+            progress_cb=cb, force_full=force_full, extensions=extensions,
         )
     except Exception as exc:
         log_q.put(f"✗ Ingestion failed: {exc}")
@@ -406,6 +533,10 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                 interactive=False,
                 wrap=True,
             )
+            gr.Markdown(
+                "💾 Backup tip: copy the entire data/lancedb/ folder to back up "
+                "all knowledge bases."
+            )
 
             with gr.Row():
                 # ── Add KB ──────────────────────────────────────────────
@@ -422,6 +553,12 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                             scale=4,
                         )
                         browse_btn = gr.Button("📁 Browse…", scale=1, min_width=110)
+                    file_types_chk = gr.CheckboxGroup(
+                        choices=_FILE_TYPES,
+                        value=_DEFAULT_FILE_TYPES,
+                        label="File types to ingest",
+                        info="Saved with the KB and reused when it is re-indexed.",
+                    )
                     with gr.Row():
                         add_btn    = gr.Button("Add KB (no index)", variant="secondary")
                         ingest_btn = gr.Button("Add + Ingest Now",  variant="primary")
@@ -480,6 +617,78 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                 label="ingestion.log (last 100 lines)",
                 lines=12, interactive=False,
                 elem_classes=["log-box"], visible=False,
+            )
+
+        # ================================================================
+        # Legal Sources (statutory / regulatory graph)
+        # ================================================================
+        with gr.Tab("⚖ Legal Sources") as legal_tab:
+
+            gr.Markdown(
+                "Load statutes and regulations into the legal knowledge graph, "
+                "which records how provisions cite, define and incorporate one "
+                "another. This is separate from the knowledge bases."
+            )
+            with gr.Row():
+                with gr.Column():
+                    gr.Markdown("### A — United States Code")
+                    usc_title_input = gr.Textbox(
+                        label="Title numbers", placeholder="26, 49",
+                    )
+                    usc_download_btn = gr.Button(
+                        "⬇ Download & Index USC Titles", variant="primary",
+                    )
+                    usc_log = gr.Textbox(
+                        label="USC Log", lines=10, interactive=False,
+                        elem_classes=["log-box"],
+                    )
+                with gr.Column():
+                    gr.Markdown("### B — Code of Federal Regulations")
+                    cfr_title_input = gr.Textbox(label="Title number", placeholder="49")
+                    cfr_parts_input = gr.Textbox(
+                        label="Part numbers",
+                        placeholder="192, 195  (blank = every part in the title)",
+                    )
+                    cfr_phmsa_btn = gr.Button(
+                        "🔧 Load All PHMSA Parts (49 CFR 191–199)", variant="secondary",
+                    )
+                    cfr_download_btn = gr.Button(
+                        "⬇ Download & Index CFR Parts", variant="primary",
+                    )
+                    cfr_log = gr.Textbox(
+                        label="CFR Log", lines=10, interactive=False,
+                        elem_classes=["log-box"],
+                    )
+
+            gr.Markdown("---\n### C — Graph Database Status")
+            graph_status_table = gr.Dataframe(
+                headers=["Source", "Provisions", "Indexed At"],
+                value=_graph_status_rows(),
+                interactive=False,
+                wrap=True,
+            )
+            _graph_selected = gr.State("")
+            graph_selected_msg = gr.Markdown("Click a row to select a source.")
+            with gr.Row():
+                graph_refresh_btn = gr.Button("↺ Refresh", variant="secondary")
+                graph_delete_btn  = gr.Button("🗑 Delete Selected Source", variant="stop")
+
+            gr.Markdown(
+                "---\n### D — Document Citation Linking\n"
+                "Find the USC and CFR citations in a knowledge base's documents and "
+                "link them to provisions already in the graph."
+            )
+            with gr.Row():
+                link_doc_dd = gr.Dropdown(
+                    choices=list(load_registry().keys()),
+                    value=None,
+                    label="Knowledge Base",
+                    scale=3,
+                )
+                link_doc_btn = gr.Button("🔗 Extract & Link Citations to Graph", scale=1)
+            link_log = gr.Textbox(
+                label="Citation Linking Log", lines=10, interactive=False,
+                elem_classes=["log-box"],
             )
 
         # ================================================================
@@ -629,6 +838,65 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                 label="Download / Ingestion Log",
                 lines=14, interactive=False,
                 elem_classes=["log-box"],
+            )
+
+        # ================================================================
+        # Research Planner
+        # ================================================================
+        with gr.Tab("🗺 Research Planner") as planner_tab:
+
+            _plan_state = gr.State({})
+
+            with gr.Row():
+                with gr.Column(scale=1):
+                    gr.Markdown("### Research Planner")
+                    plan_prompt = gr.Textbox(
+                        label="Describe your research question or task", lines=6,
+                    )
+                    generate_plan_btn = gr.Button("🤖 Generate Research Plan")
+                    plan_model_dd = gr.Dropdown(
+                        choices=_ollama_models,
+                        value=_active_model,
+                        label="Model",
+                        allow_custom_value=True,
+                    )
+                    traversal_depth_sl = gr.Slider(
+                        minimum=1, maximum=4, value=2, step=1,
+                        label="Default graph traversal depth",
+                    )
+                    plan_status = gr.Markdown("")
+                    plan_history_dd = gr.Dropdown(
+                        choices=list_plans(), value=None,
+                        label="Saved plans (most recent first)",
+                    )
+
+                with gr.Column(scale=2):
+                    gr.Markdown(
+                        "### Plan Editor\n"
+                        "Edit tasks or depth, and untick **Include** to skip a task. "
+                        "Execution uses the knowledge bases and temperature selected "
+                        "on the 💬 Chat tab."
+                    )
+                    plan_tree = gr.Dataframe(
+                        value=_plan_frame([]),
+                        headers=_PLAN_COLUMNS,
+                        datatype=["str", "str", "number", "bool"],
+                        interactive=True,
+                        wrap=True,
+                        column_widths=["10%", "65%", "12%", "13%"],
+                    )
+                    with gr.Row():
+                        run_plan_btn = gr.Button("▶ Execute Research Plan", variant="primary")
+                        stop_plan_btn = gr.Button("⏹ Stop", variant="stop")
+                        add_to_chat_btn = gr.Button("💬 Send to Chat")
+
+            plan_log = gr.Textbox(
+                label="Execution Log", lines=6, interactive=False,
+                elem_classes=["log-box"],
+            )
+            plan_results = gr.Chatbot(
+                label="Plan Results", height=500,
+                buttons=["copy", "copy_all"], render_markdown=True,
             )
 
         # ================================================================
@@ -827,22 +1095,25 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             outputs=[kb_folder_input],
         )
 
-        def add_kb(name, folder):
+        def add_kb(name, folder, file_types):
             name, folder = name.strip(), folder.strip()
             if not name or not folder:
                 return ("⚠ Both name and folder are required.", *_KB_NOOP)
             if not Path(folder).exists():
                 return (f"⚠ Folder not found: {folder}", *_KB_NOOP)
+            if not file_types:
+                return ("⚠ Select at least one file type.", *_KB_NOOP)
             register_kb(name, folder)
+            set_kb_extensions(name, file_types)
             return (f"✓ KB '{name}' registered (not yet indexed).", *_kb_refresh())
 
         add_btn.click(
             add_kb,
-            inputs=[kb_name_input, kb_folder_input],
+            inputs=[kb_name_input, kb_folder_input, file_types_chk],
             outputs=[ingest_log, *_KB_OUTPUTS],
         )
 
-        def add_and_ingest(name, folder, embed_model, ollama_base):
+        def add_and_ingest(name, folder, embed_model, ollama_base, file_types):
             name, folder = name.strip(), folder.strip()
             if not name or not folder:
                 yield ("⚠ Both name and folder are required.", *_KB_NOOP)
@@ -850,7 +1121,11 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             if not Path(folder).exists():
                 yield (f"⚠ Folder not found: {folder}", *_KB_NOOP)
                 return
+            if not file_types:
+                yield ("⚠ Select at least one file type.", *_KB_NOOP)
+                return
             register_kb(name, folder)
+            set_kb_extensions(name, file_types)
             yield (f"Registered '{name}'. Starting ingestion…\n", *_KB_NOOP)
 
             log_q: queue.Queue[str | None] = queue.Queue()
@@ -876,7 +1151,8 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
 
         ingest_btn.click(
             add_and_ingest,
-            inputs=[kb_name_input, kb_folder_input, embed_model_box, ollama_url],
+            inputs=[kb_name_input, kb_folder_input, embed_model_box, ollama_url,
+                    file_types_chk],
             outputs=[ingest_log, *_KB_OUTPUTS],
         )
 
@@ -1314,6 +1590,12 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                 yield history, "", *_btn_idle
                 return
             history = history or []
+            # The newest "Send to Chat" research context, if any
+            context = next(
+                (_message_text(m.get("content")) for m in reversed(history)
+                 if m.get("role") == "system"),
+                "",
+            )
             history.append({"role": "user",     "content": user_msg})
             history.append({"role": "assistant", "content": "_⏳ Thinking…_"})
             yield history, "", *_btn_running
@@ -1322,6 +1604,7 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                 for chunk in run_agent(
                     user_msg, chat_model, temperature,
                     kb_names or [], DEFAULT_EMBED_MODEL, ollama_base,
+                    context=context,
                 ):
                     response += chunk
                     history[-1]["content"] = response
@@ -1338,6 +1621,321 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
         submit_run = msg_input.submit(chat, inputs=_chat_inputs, outputs=_chat_outputs)
         stop_btn.click(fn=None, cancels=[chat_run, submit_run])
         clear_btn.click(lambda: ([], ""), outputs=[chatbot, msg_input])
+
+        # ── Legal Sources ─────────────────────────────────────────────────────
+
+        def usc_download_fn(titles_text):
+            try:
+                titles = _parse_numbers(titles_text)
+            except ValueError as exc:
+                yield f"⚠ {exc}"
+                return
+            if not titles:
+                yield "⚠ Enter at least one title number."
+                return
+
+            def job(log):
+                from graph.usc_ingestion import download_usc_title
+                for title in titles:
+                    try:
+                        download_usc_title(title, KUZU_DIR, log)
+                    except Exception as exc:
+                        log(f"✗ Title {title} failed: {exc}")
+
+            yield from _stream_job(job)
+
+        def cfr_download_fn(title_text, parts_text):
+            try:
+                titles = _parse_numbers(title_text)
+                parts = _parse_numbers(parts_text)
+            except ValueError as exc:
+                yield f"⚠ {exc}"
+                return
+            if len(titles) != 1:
+                yield "⚠ Enter exactly one title number."
+                return
+
+            def job(log):
+                from graph.cfr_ingestion import download_cfr_parts
+                download_cfr_parts(titles[0], parts or None, KUZU_DIR, log)
+
+            yield from _stream_job(job)
+
+        def cfr_phmsa_fn():
+            from graph.cfr_ingestion import PHMSA_PARTS
+            title, parts = next(iter(PHMSA_PARTS.items()))
+            return str(title), ", ".join(str(p) for p in parts)
+
+        def graph_refresh_fn():
+            return (
+                _graph_status_rows(),
+                gr.Dropdown(choices=list(load_registry().keys())),
+            )
+
+        _graph_outputs = [graph_status_table, link_doc_dd]
+
+        usc_download_btn.click(
+            usc_download_fn, inputs=[usc_title_input], outputs=[usc_log],
+        ).then(graph_refresh_fn, outputs=_graph_outputs).then(
+            fn=None, js=_REDRAW_TABLES_JS,
+        )
+        cfr_phmsa_btn.click(cfr_phmsa_fn, outputs=[cfr_title_input, cfr_parts_input])
+        cfr_download_btn.click(
+            cfr_download_fn, inputs=[cfr_title_input, cfr_parts_input],
+            outputs=[cfr_log],
+        ).then(graph_refresh_fn, outputs=_graph_outputs).then(
+            fn=None, js=_REDRAW_TABLES_JS,
+        )
+        for trigger in (graph_refresh_btn.click, legal_tab.select, demo.load):
+            trigger(graph_refresh_fn, outputs=_graph_outputs).then(
+                fn=None, js=_REDRAW_TABLES_JS,
+            )
+
+        def graph_select_fn(evt: gr.SelectData):
+            row = evt.row_value or []
+            key = str(row[0]) if row else ""
+            if key not in load_graph_registry():
+                return "", "Click a row to select a source."
+            return key, f"Selected: **{key}**"
+
+        graph_status_table.select(
+            graph_select_fn, outputs=[_graph_selected, graph_selected_msg],
+        )
+
+        def graph_delete_fn(key):
+            if not key:
+                return "", "⚠ Click a row to select a source first.", _graph_status_rows()
+            try:
+                from graph.store import delete_source
+                count = delete_source(key, KUZU_DIR)
+                message = f"✓ Deleted **{key}** ({count:,} provision(s))."
+            except Exception as exc:
+                message = f"⚠ Could not delete {key}: {exc}"
+            return "", message, _graph_status_rows()
+
+        graph_delete_btn.click(
+            graph_delete_fn, inputs=[_graph_selected],
+            outputs=[_graph_selected, graph_selected_msg, graph_status_table],
+        ).then(fn=None, js=_REDRAW_TABLES_JS)
+
+        def link_citations_fn(kb_name):
+            registry = load_registry()
+            if not kb_name or kb_name not in registry:
+                yield "⚠ Select a knowledge base."
+                return
+            if not load_graph_registry():
+                yield "⚠ The graph is empty — download a USC title or CFR part first."
+                return
+            folder = Path(registry[kb_name]["folder"])
+            if not folder.is_dir():
+                yield f"⚠ Folder not found: {folder}"
+                return
+
+            def job(log):
+                from rag.ingestion import SUPPORTED_EXTENSIONS
+                from graph.doc_citations import extract_and_link_citations
+                allowed = set(registry[kb_name].get("extensions") or SUPPORTED_EXTENSIONS)
+                files = sorted(
+                    f for f in folder.rglob("*")
+                    if f.is_file() and f.suffix.lower() in allowed & SUPPORTED_EXTENSIONS
+                )
+                log(f"Scanning {len(files)} document(s) in '{kb_name}'…")
+                total = 0
+                for i, path in enumerate(files, 1):
+                    rel = path.relative_to(folder)
+                    log(f"[{i}/{len(files)}] {rel}")
+                    try:
+                        total += extract_and_link_citations(
+                            path, f"{kb_name}/{rel}", KUZU_DIR, log,
+                        )
+                    except Exception as exc:
+                        log(f"    ✗ {exc}")
+                log(f"✓ {total:,} citation link(s) created.")
+
+            yield from _stream_job(job)
+
+        link_doc_btn.click(link_citations_fn, inputs=[link_doc_dd], outputs=[link_log])
+
+        # ── Research Planner ──────────────────────────────────────────────────
+
+        def generate_plan_fn(prompt, model, depth, ollama_base):
+            prompt = (prompt or "").strip()
+            if not prompt:
+                yield gr.update(), gr.update(), "⚠ Describe your research task first.", gr.update()
+                return
+            yield gr.update(), gr.update(), "⏳ Generating plan…", gr.update()
+            try:
+                mind_map = generate_mind_map(prompt, model, ollama_base, int(depth))
+            except PlanError as exc:
+                yield gr.update(), gr.update(), f"⚠ {exc}", gr.update()
+                return
+            tasks = [{**t, "include": True} for t in mind_map_to_task_list(mind_map)]
+            plan = {
+                "prompt": prompt, "root": mind_map["root"],
+                "mind_map": mind_map, "tasks": tasks,
+            }
+            name = save_plan(plan)
+            if mind_map.get("fallback"):
+                status = ("⚠ The model's reply was not a usable plan, so a single "
+                          "“General Research” task was created. Edit it or try "
+                          "another model.")
+            else:
+                status = f"✓ **{mind_map['root']}** — {len(tasks)} task(s)."
+            yield (
+                _plan_frame(tasks), plan, status,
+                gr.Dropdown(choices=list_plans(), value=name),
+            )
+
+        generate_plan_btn.click(
+            generate_plan_fn,
+            inputs=[plan_prompt, plan_model_dd, traversal_depth_sl, ollama_url],
+            outputs=[plan_tree, _plan_state, plan_status, plan_history_dd],
+        ).then(fn=None, js=_REDRAW_TABLES_JS)
+
+        def load_plan_fn(name):
+            if not name:
+                return gr.update(), gr.update(), gr.update(), gr.update()
+            try:
+                plan = load_plan(name)
+                frame = _plan_frame(plan["tasks"])
+            except Exception as exc:
+                return gr.update(), gr.update(), gr.update(), f"⚠ Could not load plan: {exc}"
+            return (
+                frame, plan, plan.get("prompt", ""),
+                f"✓ Loaded: **{plan.get('root', name)}**",
+            )
+
+        plan_history_dd.input(
+            load_plan_fn, inputs=[plan_history_dd],
+            outputs=[plan_tree, _plan_state, plan_prompt, plan_status],
+        ).then(fn=None, js=_REDRAW_TABLES_JS)
+
+        def planner_refresh_fn(base_url, current):
+            models = _get_ollama_models(base_url)
+            return (
+                gr.Dropdown(choices=models, value=_validated_model(current, models)),
+                gr.Dropdown(choices=list_plans()),
+            )
+
+        planner_tab.select(
+            planner_refresh_fn, inputs=[ollama_url, plan_model_dd],
+            outputs=[plan_model_dd, plan_history_dd],
+        )
+
+        def run_plan_fn(frame, plan, model, default_depth, temperature,
+                        kb_names, embed_model, ollama_base):
+            rows = _plan_rows(frame, default_depth)
+            tasks = [t for t in rows if t["include"]]
+            if not tasks:
+                yield "⚠ No tasks are marked Include.", [], gr.update(), gr.update()
+                return
+
+            # Keep a record of the plan as the attorney approved it
+            plan = dict(plan or {})
+            root = plan.get("root") or tasks[0]["label"]
+            def approved(items):
+                keys = ("id", "label", "depth", "include")
+                return [tuple(t.get(k) for k in keys) for t in items]
+
+            if approved(plan.get("tasks", [])) != approved(rows):
+                parents = {t["id"]: t.get("parent_id") for t in plan.get("tasks", [])}
+                plan.update(root=root, tasks=[
+                    {**t, "parent_id": parents.get(t["id"])} for t in rows
+                ])
+                save_plan(plan)
+            labels = {t["id"]: t["label"] for t in rows}
+            parents = {t["id"]: t.get("parent_id") for t in plan.get("tasks", [])}
+            history_update = gr.Dropdown(choices=list_plans())
+
+            log_lines = [f"Executing {len(tasks)} task(s) with {model}…"]
+            history: list[dict] = []
+            yield "\n".join(log_lines), history, plan, history_update
+
+            for number, task in enumerate(tasks, 1):
+                log_lines.append(
+                    f"[{number}/{len(tasks)}] {task['id']}: {task['label']} "
+                    f"(depth {task['depth']})"
+                )
+                history.append({
+                    "role": "user",
+                    "content": f"**{task['id']}** — {task['label']}",
+                })
+                history.append({"role": "assistant", "content": "_⏳ Researching…_"})
+                yield "\n".join(log_lines), history, plan, gr.update()
+
+                parent = labels.get(parents.get(task["id"]))
+                query = (
+                    f"{task['label']}\n\n"
+                    "This is one step of a research plan approved by the attorney.\n"
+                    f"Overall objective: {root}\n"
+                    + (f"Parent topic: {parent}\n" if parent else "")
+                    + "Research only this step; do not take up other topics."
+                )
+                response = ""
+                try:
+                    for chunk in run_agent(
+                        query, model, temperature, kb_names or [], embed_model,
+                        ollama_base, graph_hops=task["depth"],
+                    ):
+                        response += chunk
+                        history[-1]["content"] = response
+                        yield "\n".join(log_lines), history, plan, gr.update()
+                    log_lines.append("    ✓ done")
+                except Exception as exc:
+                    history[-1]["content"] = f"{response}\n\n⚠ Error: {exc}"
+                    log_lines.append(f"    ✗ {exc}")
+                yield "\n".join(log_lines), history, plan, gr.update()
+
+            log_lines.append("✅ Plan complete.")
+            yield "\n".join(log_lines), history, plan, gr.update()
+
+        plan_run = run_plan_btn.click(
+            run_plan_fn,
+            inputs=[plan_tree, _plan_state, plan_model_dd, traversal_depth_sl,
+                    temperature_sl, kb_checkboxes, embed_model_box, ollama_url],
+            outputs=[plan_log, plan_results, _plan_state, plan_history_dd],
+        )
+        stop_plan_btn.click(fn=None, cancels=[plan_run])
+
+        def add_to_chat_fn(results, plan, frame, depth, chat_history):
+            chat_history = list(chat_history or [])
+            root = (plan or {}).get("root", "")
+            blocks = []
+            for m in results or []:
+                text = _message_text(m.get("content"))
+                blocks.append(f"### {text}" if m.get("role") == "user" else text)
+            if not blocks:  # not yet executed: send the plan itself
+                blocks = [
+                    f"- {t['id']}: {t['label']}"
+                    for t in _plan_rows(frame, depth) if t["include"]
+                ]
+            if not blocks:
+                return chat_history, "⚠ There is no plan to send."
+            context = "📋 Research plan context"
+            if root:
+                context += f"\nObjective: {root}"
+            context += "\n\n" + "\n\n".join(blocks)
+            note = ""
+            if len(context) > _MAX_CHAT_CONTEXT:
+                context = context[:_MAX_CHAT_CONTEXT] + "\n\n[…truncated]"
+                note = f" (truncated to {_MAX_CHAT_CONTEXT:,} characters)"
+            chat_history.append({"role": "system", "content": context})
+            # The chat window does not display system messages, so say it is there
+            chat_history.append({
+                "role": "assistant",
+                "content": (
+                    f"_📋 Research plan context attached"
+                    f"{' — ' + root.rstrip('.') if root else ''}. It will inform your next "
+                    "questions until you clear the conversation._"
+                ),
+            })
+            return chat_history, f"✓ Sent to the 💬 Chat tab{note}."
+
+        add_to_chat_btn.click(
+            add_to_chat_fn,
+            inputs=[plan_results, _plan_state, plan_tree, traversal_depth_sl, chatbot],
+            outputs=[chatbot, plan_status],
+        )
 
         # ================================================================
         # Tab 5 — Summarizer

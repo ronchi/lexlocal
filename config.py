@@ -10,8 +10,20 @@ DATA_DIR.mkdir(exist_ok=True)
 
 KB_REGISTRY_FILE = DATA_DIR / "kb_registry.json"
 SETTINGS_FILE     = DATA_DIR / "settings.json"
+# BACKUP TARGET: copy this entire directory to back up all knowledge bases
 LANCEDB_DIR = str(DATA_DIR / "lancedb")
 Path(LANCEDB_DIR).mkdir(exist_ok=True)
+
+# Legal knowledge graph (LadybugDB, the maintained successor to Kuzu).  The
+# KUZU_* name is kept so the setting matches the original design document.
+KUZU_DIR = str(DATA_DIR / "kuzu_graph")
+Path(KUZU_DIR).mkdir(exist_ok=True)
+
+GRAPH_REGISTRY_FILE = DATA_DIR / "graph_registry.json"
+
+# Saved research plans (mind maps), one JSON file per plan
+PLANS_DIR = DATA_DIR / "plans"
+PLANS_DIR.mkdir(exist_ok=True)
 
 DEFAULT_OLLAMA_BASE = "http://localhost:11434"
 DEFAULT_EMBED_MODEL = "nomic-embed-text"
@@ -51,6 +63,27 @@ def register_kb(name: str, folder: str) -> None:
     registry = load_registry()
     registry[name] = {"folder": folder, "indexed": False, "doc_count": 0}
     save_registry(registry)
+
+
+def set_kb_extensions(name: str, extensions: list[str]) -> None:
+    """Remember the file-type filter chosen for a KB so re-indexing honours it."""
+    registry = load_registry()
+    if name in registry:
+        registry[name]["extensions"] = sorted(extensions)
+        save_registry(registry)
+
+
+def load_graph_registry() -> dict:
+    if GRAPH_REGISTRY_FILE.exists():
+        try:
+            return json.loads(GRAPH_REGISTRY_FILE.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def save_graph_registry(registry: dict) -> None:
+    GRAPH_REGISTRY_FILE.write_text(json.dumps(registry, indent=2), encoding="utf-8")
 
 
 def mark_kb_indexed(name: str, doc_count: int) -> None:

@@ -20,10 +20,13 @@ from config import DEFAULT_OLLAMA_BASE, DEFAULT_EMBED_MODEL, LEGAL_SYSTEM_PROMPT
 _TOOL_STATUS = {
     "search_knowledge_base": "🔍 Searching knowledge bases…",
     "draft_legal_document":  "📝 Drafting document…",
+    "search_legal_graph":    "⚖ Searching the legal graph…",
 }
 
 
-def _make_tools(kb_names: list[str], embed_model: str, ollama_base: str):
+def _make_tools(
+    kb_names: list[str], embed_model: str, ollama_base: str, graph_hops: int = 2,
+):
     """
     Return a fresh set of tool functions whose KB/model settings are
     captured in a closure.  This makes every request fully independent,
@@ -52,7 +55,51 @@ def _make_tools(kb_names: list[str], embed_model: str, ollama_base: str):
             prompt += f"Relevant context from documents:\n{context}"
         return prompt
 
-    return [search_knowledge_base, draft_legal_document]
+    @tool
+    def search_legal_graph(query: str, hops: int = 0) -> str:
+        """
+        Search the structured legal knowledge graph for provisions, definitions,
+        and cross-references related to the query. Use this for statutory and
+        regulatory research (USC, CFR). Returns the text of matching provisions
+        and their cited/incorporated provisions up to `hops` relationships away.
+        Use this BEFORE search_knowledge_base when the question involves a specific
+        statute, regulation, or defined term.
+        """
+        from graph.query import (
+            search_provisions, get_provision_text, traverse_from_provision,
+        )
+        from config import KUZU_DIR
+
+        # The caller's graph_hops is the ceiling; the model may only narrow it
+        depth = min(hops, graph_hops) if hops > 0 else graph_hops
+        try:
+            matches = search_provisions(query, KUZU_DIR, limit=10)
+            if not matches:
+                return "No matching provisions found in the legal graph."
+            results = []
+            for m in matches[:5]:
+                text = get_provision_text(m["id"], KUZU_DIR)
+                results.append(
+                    f"**{m['title']}** ({m['source']} — {m['url']})\n{text[:2000]}"
+                )
+            if depth > 1:
+                graph = traverse_from_provision(matches[0]["id"], depth, KUZU_DIR)
+                shown = {m["id"] for m in matches[:5]}
+                related = [
+                    f"- {n['label']} [{n['id']}]"
+                    for n in graph["nodes"]
+                    if n["kind"] == "Provision" and n["id"] not in shown
+                ][:30]
+                if related:
+                    results.append(
+                        f"**Related provisions within {depth} hops of "
+                        f"{matches[0]['title']}**\n" + "\n".join(related)
+                    )
+            return "\n\n---\n\n".join(results)
+        except Exception as exc:
+            return f"The legal graph could not be searched: {exc}"
+
+    return [search_knowledge_base, draft_legal_document, search_legal_graph]
 
 
 def run_agent(
@@ -62,6 +109,8 @@ def run_agent(
     kb_names: Sequence[str],
     embed_model: str = DEFAULT_EMBED_MODEL,
     ollama_base: str = DEFAULT_OLLAMA_BASE,
+    graph_hops: int = 2,
+    context: str = "",
 ) -> Generator[str, None, None]:
     """
     Run the LangGraph ReAct agent and stream back text fragments.
@@ -69,6 +118,10 @@ def run_agent(
     Yields status strings (e.g. "🔍 Searching…") during tool calls so the
     UI always shows activity, followed by the final answer tokens as they
     stream from the model.
+
+    graph_hops bounds how far search_legal_graph may walk the legal graph.
+    context is background (such as research-plan results) given to the model
+    ahead of the user's message.
     """
     llm = ChatOllama(
         model=chat_model,
@@ -77,9 +130,14 @@ def run_agent(
         streaming=True,
     )
 
-    tools = _make_tools(list(kb_names), embed_model, ollama_base)
+    tools = _make_tools(list(kb_names), embed_model, ollama_base, graph_hops)
     agent = create_react_agent(llm, tools=tools, prompt=LEGAL_SYSTEM_PROMPT)
 
+    if context:
+        user_message = (
+            f"Background from earlier research:\n{context}\n\n"
+            f"Current request:\n{user_message}"
+        )
     messages = [HumanMessage(content=user_message)]
 
     current_tool: str | None = None   # track which tool is running
@@ -123,7 +181,7 @@ def run_agent(
             # A tool just finished; briefly acknowledge before the model resumes
             tool_msg = getattr(chunk, "name", None)
             label = _TOOL_STATUS.get(tool_msg, "⚙ Tool") if tool_msg else "⚙ Tool"
-            yield f"\n\n_✓ {label.lstrip('🔍📝⚙ ').rstrip('…')} complete — reasoning…_\n\n"
+            yield f"\n\n_✓ {label.lstrip('🔍📝⚖⚙ ').rstrip('…')} complete — reasoning…_\n\n"
 
     if not answer_started:
         yield "\n\n_(No response generated — check that the Ollama model is running and the selected KBs are indexed.)_"
