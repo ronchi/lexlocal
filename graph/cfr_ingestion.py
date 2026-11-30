@@ -1,4 +1,9 @@
-"""Download Code of Federal Regulations parts from eCFR into the legal graph."""
+"""
+Download eCFR XML for CFR parts and populate Provision nodes and relationship
+edges.  The graph receives identifiers only.  Each part's XML is also saved in
+data/legal_sources/ so that it can be added to a knowledge base, which is where
+the assistant gets the text.
+"""
 
 import re
 import sys
@@ -11,14 +16,11 @@ import httpx
 from lxml import etree
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from graph.citations import normalise
+from config import LEGAL_SOURCES_DIR
+from graph.citations import PHMSA_PARTS, normalise, provision_id  # noqa: F401
 from graph.store import record_source, store_provisions
 
 API = "https://www.ecfr.gov/api/versioner/v1"
-
-PHMSA_PARTS = {
-    49: [191, 192, 193, 194, 195, 196, 197, 198, 199],  # Pipeline safety
-}
 
 _STANDARD_RE = re.compile(
     r"\b(ASME/ANSI|ANSI/ASME|ANSI/API|API|ASME|ASTM|ANSI|NFPA|MSS|PPI|NACE|AGA|GTI|IEEE|ISO|ASCE|AWS)"
@@ -92,7 +94,10 @@ def parse_part(xml_bytes: bytes, title: int, part: int) -> list[dict]:
             head = section.find("HEAD")
             heading = _text(head) if head is not None else ""
             heading = re.sub(r"^§+\s*[\d.\-–]+[a-z]?\s*", "", heading)
-        m = re.search(rf"\b{part}\.(\d+[a-z]?(?:-\d+)?)", normalise(number_text))
+        number_text = normalise(number_text)
+        if re.search(rf"-\s*{part}\.\d", number_text):
+            continue  # a "[Reserved]" range such as 192.117-192.119
+        m = re.search(rf"\b{part}\.(\d+[a-z]?(?:-\d+)?)", number_text)
         if not m:
             continue
         number = m.group(1)
@@ -129,7 +134,10 @@ def parse_part(xml_bytes: bytes, title: int, part: int) -> list[dict]:
         ]
 
         provisions.append({
-            "id": f"cfr-{title}-{part}-{number}",
+            "id": provision_id("cfr", title, f"{part}.{number}"),
+            "title_num": title,
+            "part_num": part,
+            "section": f"{part}.{number}",
             "title": heading or f"§ {part}.{number}",
             "body": body,
             "source": "CFR",
@@ -188,14 +196,16 @@ def download_cfr_parts(
             if not provisions:
                 log(f"   ⚠ Part {part} has no sections — skipped.")
                 continue
-            count = store_provisions(
-                provisions, f"cfr-{title}-{part}-", db_path, log,
-                default_cfr_title=title,
-            )
+            source_file = LEGAL_SOURCES_DIR / f"cfr_title_{title}_part_{part}.xml"
+            source_file.parent.mkdir(parents=True, exist_ok=True)
+            source_file.write_bytes(response.content)
+            count = store_provisions(provisions, f"CFR-{title}-{part}-", db_path, log)
             record_source(
                 f"CFR-{title}-{part}",
                 {"type": "cfr", "title": title, "part": part, "count": count},
             )
             total += count
-    log(f"   ✓ Title {title}: {total:,} provision(s) indexed.")
+    if total:
+        log(f"   Saved the regulation text to {LEGAL_SOURCES_DIR}")
+    log(f"   ✓ CFR Title {title}: {total:,} provisions indexed")
     return total

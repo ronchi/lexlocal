@@ -21,8 +21,8 @@ This application is distributed under the MIT license.
 """
 
 import functools
+import html
 import os
-import re
 import sys
 import json
 import queue
@@ -30,7 +30,6 @@ import socket
 import platform
 import subprocess
 import threading
-import uuid
 from pathlib import Path
 
 import gradio as gr
@@ -113,9 +112,24 @@ def _pick_folder() -> str:
         return ""
 
 
-def _pick_file() -> str:
+_DOCUMENT_FILETYPES = [
+    ("All supported", "*.pdf *.docx *.xlsx *.odt *.txt *.md"),
+    ("PDF files", "*.pdf"),
+    ("Word documents", "*.docx"),
+    ("Excel workbooks", "*.xlsx"),
+    ("OpenDocument Text", "*.odt"),
+    ("Text / Markdown", "*.txt *.md"),
+    ("All files", "*.*"),
+]
+_SCOPE_FILETYPES = [("Research scope files", "*.json"), ("All files", "*.*")]
+
+
+def _pick_file(
+    title: str = "Select Document to Summarize",
+    filetypes: list[tuple[str, str]] = _DOCUMENT_FILETYPES,
+) -> str:
     """
-    Open a native OS file-picker dialog restricted to supported document types.
+    Open a native OS file-picker dialog restricted to the given file types.
     Runs in a subprocess for the same reason as _pick_folder.
     Returns the chosen path, or an empty string on cancel / no display.
     """
@@ -140,18 +154,7 @@ def _pick_file() -> str:
         "root = tk.Tk();"
         + focus_lines +
         "path = filedialog.askopenfilename("
-        "    parent=root,"
-        "    title='Select Document to Summarize',"
-        "    filetypes=["
-        "        ('All supported', '*.pdf *.docx *.xlsx *.odt *.txt *.md'),"
-        "        ('PDF files', '*.pdf'),"
-        "        ('Word documents', '*.docx'),"
-        "        ('Excel workbooks', '*.xlsx'),"
-        "        ('OpenDocument Text', '*.odt'),"
-        "        ('Text / Markdown', '*.txt *.md'),"
-        "        ('All files', '*.*'),"
-        "    ]"
-        ");"
+        f"    parent=root, title={title!r}, filetypes={filetypes!r});"
         "root.destroy();"
         "print(path, end='')"
     )
@@ -212,7 +215,6 @@ def _extract_file_text(file_path: Path) -> tuple[str, str]:
 sys.path.insert(0, str(Path(__file__).parent))
 from config import (
     DEFAULT_OLLAMA_BASE,
-    DEFAULT_EMBED_MODEL,
     DEFAULT_CHAT_MODEL,
     DEFAULT_SUMMARIZE_PROMPT,
     load_registry,
@@ -222,18 +224,20 @@ from config import (
     load_settings,
     save_settings,
     set_kb_extensions,
-    load_graph_registry,
-    KUZU_DIR,
+    LADYBUG_DIR,
+    PLANS_DIR,
 )
-from agents.legal_agent import run_agent
+from agents.legal_agent import ResearchTrace, run_agent
 from graph.explore import (
     available_sources,
     long_label,
     neighbourhood,
     render_svg,
-    selection_text,
     short_label,
 )
+from graph.query import get_neighbors, get_provisions
+from graph.scope import ScopeError, load_scope, save_scope
+from graph.visualize import render_graph_html
 from agents.mind_map import (
     PlanError,
     generate_mind_map,
@@ -242,6 +246,7 @@ from agents.mind_map import (
     mind_map_to_task_list,
     save_plan,
 )
+from ui_common import REDRAW_TABLES_JS, header_html
 
 
 # ---------------------------------------------------------------------------
@@ -293,72 +298,71 @@ _FILE_TYPES = [
     ("Excel (.xlsx)", ".xlsx"),
     ("OpenDocument (.odt)", ".odt"),
     ("Text (.txt)", ".txt"),
+    ("Statute XML (usc_title_*.xml, cfr_title_*.xml)", ".xml"),
 ]
-_DEFAULT_FILE_TYPES = [".pdf", ".docx", ".md", ".txt"]
+_DEFAULT_FILE_TYPES = [".pdf", ".docx", ".md", ".txt", ".xml"]
 
 
 # ---------------------------------------------------------------------------
-# Legal graph and research planner helpers
+# Research scope, provenance and research planner helpers
 # ---------------------------------------------------------------------------
 
-def _graph_status_rows() -> list[list]:
-    return [
-        [key, entry.get("count", 0), str(entry.get("ingested_at", "")).replace("T", " ")]
-        for key, entry in sorted(load_graph_registry().items())
-    ]
+_NO_SCOPE = {"ids": [], "hops": 1}
+_NO_PROVENANCE = (
+    "<p style='color:#888;padding:1em'>No graph provisions were consulted for "
+    "this response.</p>"
+)
 
 
-def _parse_numbers(text: str) -> list[int]:
-    """Parse "26, 49" into [26, 49].  Raises ValueError on anything else."""
-    items = [t for t in (text or "").replace(";", ",").replace(" ", ",").split(",") if t]
-    if not all(t.isdigit() and int(t) > 0 for t in items):
-        raise ValueError("Enter positive whole numbers separated by commas.")
-    return list(dict.fromkeys(int(t) for t in items))
+def _scope_summary(scope: dict) -> str:
+    ids = (scope or {}).get("ids") or []
+    if not ids:
+        return "No research scope. The assistant searches everything selected."
+    text = f"**Scope loaded: {len(ids)} provisions, hops={scope['hops']}**"
+    try:
+        missing = len(ids) - len(get_provisions(ids, LADYBUG_DIR))
+    except Exception as exc:
+        return f"{text}\n\n⚠ Could not read the legal graph: {exc}"
+    if missing:
+        text += (
+            f"\n\n⚠ {missing} of them are not in the legal graph. Load their "
+            "sources in LexGraph so that linked provisions can be followed."
+        )
+    return text
 
 
-def _stream_job(job):
-    """
-    Run job(log) in a background thread and yield the growing log text, the
-    same way ingestion is streamed.
-    """
-    log_q: queue.Queue[str | None] = queue.Queue()
-
-    def worker():
-        try:
-            job(log_q.put)
-        except Exception as exc:
-            log_q.put(f"✗ Failed: {exc}")
-        finally:
-            log_q.put(None)
-
-    threading.Thread(target=worker, daemon=True).start()
-    lines: list[str] = []
-    while True:
-        try:
-            msg = log_q.get(timeout=2)
-        except queue.Empty:
-            yield "\n".join(lines) + "\n⏳ working…"
-            continue
-        if msg is None:
-            break
-        lines.append(msg)
-        yield "\n".join(lines)
-    yield "\n".join(lines) + "\n\n✅ Finished."
+def _chat_scope_note(scope: dict) -> str:
+    ids = (scope or {}).get("ids") or []
+    if not ids:
+        return ""
+    return f"⚖ **Research scope active:** {len(ids)} provisions, hops={scope['hops']}"
 
 
-# Gradio's virtual table keeps the old number of visible rows after an update
-# until it is scrolled.  Run this after changing a table's contents.
-_REDRAW_TABLES_JS = """
-() => { for (const ms of [100, 600]) setTimeout(() => document
-    .querySelectorAll('.virtual-table-viewport')
-    .forEach(v => v.dispatchEvent(new Event('scroll'))), ms); }
-"""
+def _warning_block(warnings: list[str]) -> str:
+    return "".join(f"> ⚠ **Research scope:** {w}\n\n" for w in warnings)
+
+
+def _provenance_view(ids: list[str]) -> str:
+    """The graph of the provisions a response consulted."""
+    if not ids:
+        return _NO_PROVENANCE
+    try:
+        graph = get_neighbors(ids, LADYBUG_DIR, hops=0)
+    except Exception as exc:
+        return f"<p style='padding:1em'>Could not read the legal graph: {html.escape(str(exc))}</p>"
+    if not graph["nodes"]:
+        return _NO_PROVENANCE
+    title = ""
+    if len(ids) > len(graph["nodes"]):
+        title = f"Showing {len(graph['nodes'])} of {len(ids)} provisions consulted"
+    return render_graph_html(
+        graph, highlight_ids=set(ids), height="420px", title=title,
+    )
+
 
 _PLAN_COLUMNS = ["ID", "Task", "Depth", "Include"]
 # Longest research context handed to the model from the Chat tab
 _MAX_CHAT_CONTEXT = 12_000
-# Provision text sent from the Graph Explorer, within the chat context limit
-_MAX_GRAPH_TEXT = 12_000
 
 
 def _plan_frame(tasks: list[dict]) -> pd.DataFrame:
@@ -388,22 +392,6 @@ def _plan_rows(frame, default_depth: int) -> list[dict]:
             "include": bool(include) and not pd.isna(include),
         })
     return tasks
-
-
-# First line of a Graph Explorer context; the id ties it to its selection
-_GRAPH_CONTEXT_RE = re.compile(r"^⚖ Legal graph selection #(\w+)( \(restricted\))?")
-
-
-def _allowed_provisions(context: str, focus: dict | None) -> list[str] | None:
-    """
-    The provisions the graph search is limited to for this chat context, or
-    None when it is unrestricted.  A restricted context whose selection is no
-    longer held allows nothing, rather than everything.
-    """
-    match = _GRAPH_CONTEXT_RE.match(context or "")
-    if not match or not match.group(2):
-        return None
-    return list((focus or {}).get(match.group(1), []))
 
 
 def _message_text(content) -> str:
@@ -475,16 +463,13 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
 
     with gr.Blocks(title="LexLocal — Legal AI Assistant") as demo:
 
-        gr.Markdown(
-            "# ⚖ LexLocal — Legal AI Assistant\n"
-            "A locally-running legal research assistant powered by Ollama. "
-            "No data leaves your machine."
-        )
+        header = gr.HTML()
 
         # Shared state: raw CourtListener search results list
         _cl_results_state = gr.State([])
-        # Graph Explorer selections sent to Chat: {selection id: [provision ids]}
-        _graph_focus = gr.State({})
+        # The attorney's research scope, and what the last chat response consulted
+        active_scope = gr.State(dict(_NO_SCOPE))
+        _traversal = gr.State([])
 
         # No background timers for KB or URL — refreshes are triggered explicitly
         # after each mutating operation so the UI is never interrupted mid-scroll.
@@ -566,8 +551,29 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             )
             gr.Markdown(
                 "💾 Backup tip: copy the entire data/lancedb/ folder to back up "
-                "all knowledge bases."
+                "all knowledge bases, and data/ladybug_graph/ for the legal graph."
             )
+
+            with gr.Accordion("⚖ Research Scope (optional)", open=False):
+                gr.Markdown(
+                    "Limit research to the provisions chosen in LexGraph (or on the "
+                    "🕸 Graph Explorer tab), plus what they cite. It applies to the "
+                    "💬 Chat and 🗺 Research Planner tabs. If too little matches, the "
+                    "search widens and the answer says so."
+                )
+                with gr.Row():
+                    scope_file_tb = gr.Textbox(
+                        show_label=False, scale=4,
+                        placeholder="Path to scope JSON exported from LexGraph",
+                    )
+                    scope_browse_btn = gr.Button("Browse…", scale=1, min_width=110)
+                    scope_load_btn = gr.Button("Load Scope", variant="primary", scale=1)
+                scope_hops_sl = gr.Slider(
+                    1, 3, value=1, step=1, label="Retrieval hops from scope",
+                )
+                scope_summary_md = gr.Markdown(_scope_summary(_NO_SCOPE))
+                scope_error_md = gr.Markdown("")
+                clear_scope_btn = gr.Button("Clear Scope")
 
             with gr.Row():
                 # ── Add KB ──────────────────────────────────────────────
@@ -651,86 +657,14 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             )
 
         # ================================================================
-        # Legal Sources (statutory / regulatory graph)
-        # ================================================================
-        with gr.Tab("⚖ Legal Sources") as legal_tab:
-
-            gr.Markdown(
-                "Load statutes and regulations into the legal knowledge graph, "
-                "which records how provisions cite, define and incorporate one "
-                "another. This is separate from the knowledge bases."
-            )
-            with gr.Row():
-                with gr.Column():
-                    gr.Markdown("### A — United States Code")
-                    usc_title_input = gr.Textbox(
-                        label="Title numbers", placeholder="26, 49",
-                    )
-                    usc_download_btn = gr.Button(
-                        "⬇ Download & Index USC Titles", variant="primary",
-                    )
-                    usc_log = gr.Textbox(
-                        label="USC Log", lines=10, interactive=False,
-                        elem_classes=["log-box"],
-                    )
-                with gr.Column():
-                    gr.Markdown("### B — Code of Federal Regulations")
-                    cfr_title_input = gr.Textbox(label="Title number", placeholder="49")
-                    cfr_parts_input = gr.Textbox(
-                        label="Part numbers",
-                        placeholder="192, 195  (blank = every part in the title)",
-                    )
-                    cfr_phmsa_btn = gr.Button(
-                        "🔧 Load All PHMSA Parts (49 CFR 191–199)", variant="secondary",
-                    )
-                    cfr_download_btn = gr.Button(
-                        "⬇ Download & Index CFR Parts", variant="primary",
-                    )
-                    cfr_log = gr.Textbox(
-                        label="CFR Log", lines=10, interactive=False,
-                        elem_classes=["log-box"],
-                    )
-
-            gr.Markdown("---\n### C — Graph Database Status")
-            graph_status_table = gr.Dataframe(
-                headers=["Source", "Provisions", "Indexed At"],
-                value=_graph_status_rows(),
-                interactive=False,
-                wrap=True,
-            )
-            _graph_selected = gr.State("")
-            graph_selected_msg = gr.Markdown("Click a row to select a source.")
-            with gr.Row():
-                graph_refresh_btn = gr.Button("↺ Refresh", variant="secondary")
-                graph_delete_btn  = gr.Button("🗑 Delete Selected Source", variant="stop")
-
-            gr.Markdown(
-                "---\n### D — Document Citation Linking\n"
-                "Find the USC and CFR citations in a knowledge base's documents and "
-                "link them to provisions already in the graph."
-            )
-            with gr.Row():
-                link_doc_dd = gr.Dropdown(
-                    choices=list(load_registry().keys()),
-                    value=None,
-                    label="Knowledge Base",
-                    scale=3,
-                )
-                link_doc_btn = gr.Button("🔗 Extract & Link Citations to Graph", scale=1)
-            link_log = gr.Textbox(
-                label="Citation Linking Log", lines=10, interactive=False,
-                elem_classes=["log-box"],
-            )
-
-        # ================================================================
         # Graph Explorer
         # ================================================================
         with gr.Tab("🕸 Graph Explorer") as explorer_tab:
 
             gr.Markdown(
-                "See how loaded provisions link to one another, choose the ones "
-                "that matter, and send them to the 💬 Chat tab as the focus of "
-                "your next question."
+                "See how provisions link to one another, choose the ones that "
+                "matter, and use them as your research scope. Load statutes and "
+                "regulations in **LexGraph** (`uv run lexgraph/app.py`)."
             )
             _gx_graph = gr.State({"nodes": [], "edges": [], "omitted": 0})
             _gx_excluded = gr.State([])
@@ -766,14 +700,9 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                         choices=[], value=[], label="Untick a provision to leave it out",
                         elem_classes=["gx-nodes"],
                     )
-                    gr.Markdown("### 4 — Use in Chat")
+                    gr.Markdown("### 4 — Use as research scope")
                     gx_size = gr.Markdown("")
-                    gx_strict = gr.Checkbox(
-                        value=True,
-                        label="Limit the assistant's legal graph search to this selection",
-                        info="Knowledge bases ticked on the Chat tab are still searched.",
-                    )
-                    gx_send_btn = gr.Button("💬 Send to Chat", variant="primary")
+                    gx_send_btn = gr.Button("⚖ Use as Research Scope", variant="primary")
                     gx_send_status = gr.Markdown("")
 
         # ================================================================
@@ -1021,6 +950,7 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                     )
 
                 with gr.Column(scale=3):
+                    chat_scope_md = gr.Markdown("")
                     chatbot = gr.Chatbot(
                         label="Legal Assistant",
                         height=540,
@@ -1039,6 +969,12 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                         stop_btn = gr.Button("⏹ Stop", variant="stop",    scale=1,
                                              visible=False)
                     clear_btn = gr.Button("Clear Conversation", size="sm")
+                    with gr.Accordion("🔍 Provisions Considered", open=False):
+                        provenance_html = gr.HTML(_NO_PROVENANCE)
+                        open_in_lexgraph_btn = gr.Button(
+                            "Open These Provisions in LexGraph", size="sm",
+                        )
+                        open_in_lexgraph_md = gr.Markdown("")
 
         # ================================================================
         # Event handlers
@@ -1151,6 +1087,15 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             else:
                 note = "⚠️ LAN mode not active — restart with `uv run app.py --lan` to allow sharing with colleagues on your Local Area Network."
             return local, note
+
+        demo.load(
+            lambda: header_html(
+                "LexLocal — Legal AI Assistant",
+                "A locally-running legal research assistant powered by Ollama. "
+                "No data leaves your machine.",
+            ),
+            outputs=[header],
+        )
 
         refresh_url_btn.click(_get_urls, outputs=[local_url_box, share_note])
         # Populate URL once when the page loads — no repeating timer needed.
@@ -1671,9 +1616,9 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
         _btn_idle    = (gr.update(visible=True),  gr.update(visible=False))
 
         def chat(user_msg, history, kb_names, chat_model, temperature, ollama_base,
-                 graph_focus):
+                 scope, embed_model):
             if not user_msg.strip():
-                yield history, "", *_btn_idle
+                yield history, "", *_btn_idle, gr.update(), gr.update(), gr.update()
                 return
             history = history or []
             # The newest "Send to Chat" research context, if any
@@ -1684,165 +1629,99 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             )
             history.append({"role": "user",     "content": user_msg})
             history.append({"role": "assistant", "content": "_⏳ Thinking…_"})
-            yield history, "", *_btn_running
+            yield history, "", *_btn_running, _NO_PROVENANCE, [], ""
             response = ""
+            trace = ResearchTrace()
+            scope = scope or _NO_SCOPE
             try:
                 for chunk in run_agent(
                     user_msg, chat_model, temperature,
-                    kb_names or [], DEFAULT_EMBED_MODEL, ollama_base,
-                    context=context,
-                    allowed_provisions=_allowed_provisions(context, graph_focus),
+                    kb_names or [], embed_model, ollama_base,
+                    context=context, scope_ids=scope["ids"],
+                    scope_hops=scope["hops"], trace=trace,
                 ):
                     response += chunk
-                    history[-1]["content"] = response
-                    yield history, "", *_btn_running
+                    history[-1]["content"] = _warning_block(trace.warnings) + response
+                    yield (history, "", *_btn_running,
+                           gr.update(), gr.update(), gr.update())
             except Exception as exc:
-                history[-1]["content"] = f"⚠ Error: {exc}"
-            yield history, "", *_btn_idle
+                history[-1]["content"] = (
+                    _warning_block(trace.warnings) + f"⚠ Error: {exc}"
+                )
+            ids = trace.traversal_ids
+            yield history, "", *_btn_idle, _provenance_view(ids), ids, ""
 
         _chat_inputs  = [msg_input, chatbot, kb_checkboxes,
                          chat_model_dd, temperature_sl, chat_ollama_url,
-                         _graph_focus]
-        _chat_outputs = [chatbot, msg_input, send_btn, stop_btn]
+                         active_scope, embed_model_box]
+        _chat_outputs = [chatbot, msg_input, send_btn, stop_btn,
+                         provenance_html, _traversal, open_in_lexgraph_md]
 
         chat_run = send_btn.click(chat, inputs=_chat_inputs, outputs=_chat_outputs)
         submit_run = msg_input.submit(chat, inputs=_chat_inputs, outputs=_chat_outputs)
         stop_btn.click(fn=None, cancels=[chat_run, submit_run])
-        clear_btn.click(lambda: ([], ""), outputs=[chatbot, msg_input])
-
-        # ── Legal Sources ─────────────────────────────────────────────────────
-
-        def usc_download_fn(titles_text):
-            try:
-                titles = _parse_numbers(titles_text)
-            except ValueError as exc:
-                yield f"⚠ {exc}"
-                return
-            if not titles:
-                yield "⚠ Enter at least one title number."
-                return
-
-            def job(log):
-                from graph.usc_ingestion import download_usc_title
-                for title in titles:
-                    try:
-                        download_usc_title(title, KUZU_DIR, log)
-                    except Exception as exc:
-                        log(f"✗ Title {title} failed: {exc}")
-
-            yield from _stream_job(job)
-
-        def cfr_download_fn(title_text, parts_text):
-            try:
-                titles = _parse_numbers(title_text)
-                parts = _parse_numbers(parts_text)
-            except ValueError as exc:
-                yield f"⚠ {exc}"
-                return
-            if len(titles) != 1:
-                yield "⚠ Enter exactly one title number."
-                return
-
-            def job(log):
-                from graph.cfr_ingestion import download_cfr_parts
-                download_cfr_parts(titles[0], parts or None, KUZU_DIR, log)
-
-            yield from _stream_job(job)
-
-        def cfr_phmsa_fn():
-            from graph.cfr_ingestion import PHMSA_PARTS
-            title, parts = next(iter(PHMSA_PARTS.items()))
-            return str(title), ", ".join(str(p) for p in parts)
-
-        def graph_refresh_fn():
-            return (
-                _graph_status_rows(),
-                gr.Dropdown(choices=list(load_registry().keys())),
-            )
-
-        _graph_outputs = [graph_status_table, link_doc_dd]
-
-        usc_download_btn.click(
-            usc_download_fn, inputs=[usc_title_input], outputs=[usc_log],
-        ).then(graph_refresh_fn, outputs=_graph_outputs).then(
-            fn=None, js=_REDRAW_TABLES_JS,
-        )
-        cfr_phmsa_btn.click(cfr_phmsa_fn, outputs=[cfr_title_input, cfr_parts_input])
-        cfr_download_btn.click(
-            cfr_download_fn, inputs=[cfr_title_input, cfr_parts_input],
-            outputs=[cfr_log],
-        ).then(graph_refresh_fn, outputs=_graph_outputs).then(
-            fn=None, js=_REDRAW_TABLES_JS,
-        )
-        for trigger in (graph_refresh_btn.click, legal_tab.select, demo.load):
-            trigger(graph_refresh_fn, outputs=_graph_outputs).then(
-                fn=None, js=_REDRAW_TABLES_JS,
-            )
-
-        def graph_select_fn(evt: gr.SelectData):
-            row = evt.row_value or []
-            key = str(row[0]) if row else ""
-            if key not in load_graph_registry():
-                return "", "Click a row to select a source."
-            return key, f"Selected: **{key}**"
-
-        graph_status_table.select(
-            graph_select_fn, outputs=[_graph_selected, graph_selected_msg],
+        clear_btn.click(
+            lambda: ([], "", _NO_PROVENANCE, [], ""),
+            outputs=[chatbot, msg_input, provenance_html, _traversal,
+                     open_in_lexgraph_md],
         )
 
-        def graph_delete_fn(key):
-            if not key:
-                return "", "⚠ Click a row to select a source first.", _graph_status_rows()
+        def open_in_lexgraph_fn(ids):
+            if not ids:
+                return "⚠ The last response consulted no graph provisions."
             try:
-                from graph.store import delete_source
-                count = delete_source(key, KUZU_DIR)
-                message = f"✓ Deleted **{key}** ({count:,} provision(s))."
-            except Exception as exc:
-                message = f"⚠ Could not delete {key}: {exc}"
-            return "", message, _graph_status_rows()
-
-        graph_delete_btn.click(
-            graph_delete_fn, inputs=[_graph_selected],
-            outputs=[_graph_selected, graph_selected_msg, graph_status_table],
-        ).then(fn=None, js=_REDRAW_TABLES_JS)
-
-        def link_citations_fn(kb_name):
-            registry = load_registry()
-            if not kb_name or kb_name not in registry:
-                yield "⚠ Select a knowledge base."
-                return
-            if not load_graph_registry():
-                yield "⚠ The graph is empty — download a USC title or CFR part first."
-                return
-            folder = Path(registry[kb_name]["folder"])
-            if not folder.is_dir():
-                yield f"⚠ Folder not found: {folder}"
-                return
-
-            def job(log):
-                from rag.ingestion import SUPPORTED_EXTENSIONS
-                from graph.doc_citations import extract_and_link_citations
-                allowed = set(registry[kb_name].get("extensions") or SUPPORTED_EXTENSIONS)
-                files = sorted(
-                    f for f in folder.rglob("*")
-                    if f.is_file() and f.suffix.lower() in allowed & SUPPORTED_EXTENSIONS
+                path = save_scope(
+                    ids, 1, PLANS_DIR, "Provisions considered in a LexLocal chat",
                 )
-                log(f"Scanning {len(files)} document(s) in '{kb_name}'…")
-                total = 0
-                for i, path in enumerate(files, 1):
-                    rel = path.relative_to(folder)
-                    log(f"[{i}/{len(files)}] {rel}")
-                    try:
-                        total += extract_and_link_citations(
-                            path, f"{kb_name}/{rel}", KUZU_DIR, log,
-                        )
-                    except Exception as exc:
-                        log(f"    ✗ {exc}")
-                log(f"✓ {total:,} citation link(s) created.")
+            except (OSError, ScopeError) as exc:
+                return f"⚠ Could not save the scope file: {exc}"
+            return (
+                f"✓ Saved to `{path}`\n\nIn LexGraph, paste that path into the box "
+                "beside **Load Scope File**."
+            )
 
-            yield from _stream_job(job)
+        open_in_lexgraph_btn.click(
+            open_in_lexgraph_fn, inputs=[_traversal], outputs=[open_in_lexgraph_md],
+        )
 
-        link_doc_btn.click(link_citations_fn, inputs=[link_doc_dd], outputs=[link_log])
+        # ── Research scope ────────────────────────────────────────────────────
+
+        def scope_load_fn(path, scope, hops):
+            if not (path or "").strip():
+                return scope, hops, "⚠ Choose a scope file first."
+            try:
+                loaded = load_scope(path)
+            except (OSError, ScopeError) as exc:
+                return scope, hops, f"⚠ {exc} The scope was not changed."
+            note = f"Note: {loaded['note']}" if loaded["note"] else ""
+            return (
+                {"ids": loaded["scope_ids"], "hops": loaded["hops"]},
+                loaded["hops"], note,
+            )
+
+        scope_load_btn.click(
+            scope_load_fn, inputs=[scope_file_tb, active_scope, scope_hops_sl],
+            outputs=[active_scope, scope_hops_sl, scope_error_md],
+        )
+        scope_browse_btn.click(
+            lambda: (
+                (lambda p: gr.Textbox(value=p) if p else gr.Textbox())(
+                    _pick_file("Select a Research Scope File", _SCOPE_FILETYPES))
+            ),
+            outputs=[scope_file_tb],
+        )
+        scope_hops_sl.release(
+            lambda scope, hops: {**scope, "hops": int(hops)},
+            inputs=[active_scope, scope_hops_sl], outputs=[active_scope],
+        )
+        clear_scope_btn.click(
+            lambda: (dict(_NO_SCOPE), 1, ""),
+            outputs=[active_scope, scope_hops_sl, scope_error_md],
+        )
+        active_scope.change(
+            lambda scope: (_scope_summary(scope), _chat_scope_note(scope)),
+            inputs=[active_scope], outputs=[scope_summary_md, chat_scope_md],
+        )
 
         # ── Research Planner ──────────────────────────────────────────────────
 
@@ -1878,7 +1757,7 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             generate_plan_fn,
             inputs=[plan_prompt, plan_model_dd, traversal_depth_sl, ollama_url],
             outputs=[plan_tree, _plan_state, plan_status, plan_history_dd],
-        ).then(fn=None, js=_REDRAW_TABLES_JS)
+        ).then(fn=None, js=REDRAW_TABLES_JS)
 
         def load_plan_fn(name):
             if not name:
@@ -1896,7 +1775,7 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
         plan_history_dd.input(
             load_plan_fn, inputs=[plan_history_dd],
             outputs=[plan_tree, _plan_state, plan_prompt, plan_status],
-        ).then(fn=None, js=_REDRAW_TABLES_JS)
+        ).then(fn=None, js=REDRAW_TABLES_JS)
 
         def planner_refresh_fn(base_url, current):
             models = _get_ollama_models(base_url)
@@ -1911,7 +1790,8 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
         )
 
         def run_plan_fn(frame, plan, model, default_depth, temperature,
-                        kb_names, embed_model, ollama_base):
+                        kb_names, embed_model, ollama_base, scope):
+            scope = scope or _NO_SCOPE
             rows = _plan_rows(frame, default_depth)
             tasks = [t for t in rows if t["include"]]
             if not tasks:
@@ -1960,18 +1840,27 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                     + "Research only this step; do not take up other topics."
                 )
                 response = ""
+                trace = ResearchTrace()
                 try:
                     for chunk in run_agent(
                         query, model, temperature, kb_names or [], embed_model,
                         ollama_base, graph_hops=task["depth"],
+                        scope_ids=scope["ids"], scope_hops=scope["hops"],
+                        trace=trace,
                     ):
                         response += chunk
-                        history[-1]["content"] = response
+                        history[-1]["content"] = (
+                            _warning_block(trace.warnings) + response
+                        )
                         yield "\n".join(log_lines), history, plan, gr.update()
                     log_lines.append("    ✓ done")
                 except Exception as exc:
-                    history[-1]["content"] = f"{response}\n\n⚠ Error: {exc}"
+                    history[-1]["content"] = (
+                        _warning_block(trace.warnings)
+                        + f"{response}\n\n⚠ Error: {exc}"
+                    )
                     log_lines.append(f"    ✗ {exc}")
+                log_lines += [f"    ⚠ {w}" for w in trace.warnings]
                 yield "\n".join(log_lines), history, plan, gr.update()
 
             log_lines.append("✅ Plan complete.")
@@ -1980,7 +1869,8 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
         plan_run = run_plan_btn.click(
             run_plan_fn,
             inputs=[plan_tree, _plan_state, plan_model_dd, traversal_depth_sl,
-                    temperature_sl, kb_checkboxes, embed_model_box, ollama_url],
+                    temperature_sl, kb_checkboxes, embed_model_box, ollama_url,
+                    active_scope],
             outputs=[plan_log, plan_results, _plan_state, plan_history_dd],
         )
         stop_plan_btn.click(fn=None, cancels=[plan_run])
@@ -2029,21 +1919,24 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
 
         def gx_sources_fn(ticked, known):
             """Refresh the source list, ticking newly loaded sources."""
-            sources = available_sources(KUZU_DIR)
+            sources = available_sources(LADYBUG_DIR)
             value = [s for s in sources if s in (ticked or []) or s not in (known or [])]
             return gr.CheckboxGroup(choices=sources, value=value), sources
 
         def gx_search_fn(query, chosen):
             from graph.query import search_provisions
             chosen = chosen or []
-            found = search_provisions(query, KUZU_DIR, limit=25)
+            try:
+                found = search_provisions(query, LADYBUG_DIR, limit=25)
+            except Exception as exc:
+                return gr.update(), f"⚠ Could not search the graph: {exc}"
             choices = {i: short_label(i) for i in chosen}
             for item in found:
                 choices[item["id"]] = long_label(item["id"], item["title"])
             if found:
                 message = f"{len(found)} match(es). Pick starting provisions from the list."
             elif (query or "").strip():
-                message = "⚠ Nothing found. Load sources on the ⚖ Legal Sources tab."
+                message = "⚠ Nothing found. Load sources in LexGraph."
             else:
                 message = "⚠ Enter a citation or keywords to search for."
             return (
@@ -2052,33 +1945,17 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             )
 
         def gx_view(graph, excluded, sources):
-            """Diagram and size summary for the current selection."""
+            """Diagram and size of the current selection."""
             selected = [n for n in graph["nodes"] if n["id"] not in set(excluded)]
             diagram = render_svg(graph, {n["id"] for n in selected}, sources)
             if not graph["nodes"]:
                 return diagram, ""
             if not selected:
                 return diagram, "⚠ No provisions are selected."
-            text, left_out, shortened = selection_text(selected, KUZU_DIR, _MAX_GRAPH_TEXT)
-            summary = (
-                f"**{len(selected)}** provision(s) selected · "
-                f"**{len(text):,}** of {_MAX_GRAPH_TEXT:,} characters used."
-            )
-            titles = {n["id"]: short_label(n["id"], n["title"]) for n in selected}
-            if shortened:
-                summary += "\n\n⚠ Shortened to fit: " + ", ".join(titles[i] for i in shortened)
-            if left_out:
-                named = ", ".join(titles[i] for i in left_out[:8])
-                if len(left_out) > 8:
-                    named += f" and {len(left_out) - 8} more"
-                summary += (
-                    f"\n\n⚠ The text of {len(left_out)} provision(s) will **not** fit: "
-                    f"{named}. Untick others to make room."
-                )
-            return diagram, summary
+            return diagram, f"**{len(selected)}** provision(s) selected."
 
         def gx_build_fn(start, sources, depth, excluded, known):
-            graph = neighbourhood(start or [], sources or [], int(depth), KUZU_DIR)
+            graph = neighbourhood(start or [], sources or [], int(depth), LADYBUG_DIR)
             ids = [n["id"] for n in graph["nodes"]]
             # Picking a provision as a start brings it back into the selection
             excluded = [i for i in excluded or [] if i not in set(start or [])]
@@ -2111,44 +1988,17 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             return (gr.CheckboxGroup(value=ticked),
                     *gx_tick_fn(ticked, graph, excluded, known))
 
-        def gx_send_fn(graph, excluded, strict, focus, chat_history):
-            chat_history = list(chat_history or [])
-            selected = [n for n in graph["nodes"] if n["id"] not in set(excluded or [])]
+        def gx_send_fn(graph, excluded, hops, scope):
+            selected = [
+                n["id"] for n in graph["nodes"] if n["id"] not in set(excluded or [])
+            ]
             if not selected:
-                return chat_history, focus, "⚠ Select at least one provision first."
-            text, left_out, _ = selection_text(selected, KUZU_DIR, _MAX_GRAPH_TEXT)
-            selection_id = uuid.uuid4().hex[:8]
-            header = f"⚖ Legal graph selection #{selection_id}"
-            if strict:
-                header += (
-                    " (restricted)\nThe attorney has limited legal research to the "
-                    "provisions listed here. Do not rely on other statutes or "
-                    "regulations; say so if these do not answer the question."
-                )
-            context = f"{header}\n\n{text}"
-            if left_out:
-                listing = "\n".join(
-                    f"- {n['title']}  [{n['id']}]" for n in selected if n["id"] in left_out
-                )
-                context += (
-                    "\n\nAlso selected, but too long to include here (use "
-                    f"search_legal_graph to read them):\n{listing}"
-                )
-            names = ", ".join(short_label(n["id"], n["title"]) for n in selected[:8])
-            if len(selected) > 8:
-                names += f" and {len(selected) - 8} more"
-            chat_history.append({"role": "system", "content": context})
-            chat_history.append({
-                "role": "assistant",
-                "content": (
-                    f"_⚖ Legal graph selection attached: {names}."
-                    + (" Legal graph searches are limited to this selection." if strict else "")
-                    + " It applies until you send another selection or research plan, "
-                    "or clear the conversation._"
-                ),
-            })
-            focus = {**(focus or {}), selection_id: [n["id"] for n in selected]}
-            return chat_history, focus, "✓ Sent to the 💬 Chat tab."
+                return scope, "⚠ Select at least one provision first."
+            return (
+                {"ids": selected, "hops": int(hops)},
+                f"✓ {len(selected)} provision(s) are now the research scope "
+                f"(hops={int(hops)}). Change or clear it on the 📚 Knowledge Bases tab.",
+            )
 
         _gx_source_io = dict(
             inputs=[gx_sources, _gx_known_sources],
@@ -2181,8 +2031,8 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             )
         gx_send_btn.click(
             gx_send_fn,
-            inputs=[_gx_graph, _gx_excluded, gx_strict, _graph_focus, chatbot],
-            outputs=[chatbot, _graph_focus, gx_send_status],
+            inputs=[_gx_graph, _gx_excluded, scope_hops_sl, active_scope],
+            outputs=[active_scope, gx_send_status],
         )
 
         # ================================================================

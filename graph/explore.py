@@ -1,17 +1,17 @@
 """
-Graph Explorer: choose a neighbourhood of the legal graph, draw it, and turn
-the attorney's selection into context for a Chat prompt.
+Graph Explorer: choose a neighbourhood of the legal graph and draw it, so the
+attorney can pick the provisions that make up a research scope.
 
 The drawing is a self-contained SVG built here, so nothing is loaded from the
 internet.
 """
 
 import html
-import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+from graph.citations import cite_for, source_key
 from graph.schema import connect, rows
 
 STANDARDS = "Incorporated standards"
@@ -19,36 +19,27 @@ MAX_NODES = 60
 _PROVISION_RELS = ("CITES", "INCORPORATES", "AMENDS")
 
 
-def source_key(node_id: str) -> str:
-    """The loaded source a provision belongs to, named as in the graph registry."""
-    if m := re.match(r"/us/usc/t([^/]+)/", node_id):
-        return f"USC-{m.group(1)}"
-    if m := re.match(r"cfr-(\d+)-(\d+)-", node_id):
-        return f"CFR-{m.group(1)}-{m.group(2)}"
-    return STANDARDS
-
-
-def short_label(node_id: str, title: str = "") -> str:
+def short_label(node_id: str) -> str:
     """A citation short enough to fit in a diagram box."""
-    if m := re.match(r"/us/usc/t([^/]+)/s(.+)", node_id):
-        return f"{m.group(1)} U.S.C. § {m.group(2)}"
-    if m := re.match(r"cfr-(\d+)-(\d+)-(.+)", node_id):
-        return f"{m.group(1)} CFR § {m.group(2)}.{m.group(3)}"
-    return title or node_id
+    return cite_for(node_id).replace(" C.F.R. ", " CFR ")
 
 
 def long_label(node_id: str, title: str) -> str:
     """Citation and heading, for lists."""
-    label = short_label(node_id, title)
-    return title if label == title else f"{label} — {title}"
+    label = short_label(node_id)
+    return f"{label} — {title}" if title else label
 
 
 def available_sources(db_path: str) -> list[str]:
     """Loaded sources, plus the incorporated standards if there are any."""
     from config import load_graph_registry
-    sources = sorted(load_graph_registry())
     with connect(db_path) as conn:
-        if rows(conn, "MATCH (p:Provision) WHERE p.type = 'document' RETURN p.id LIMIT 1"):
+        if conn is None:
+            return []
+        sources = sorted(load_graph_registry())
+        if rows(
+            conn, "MATCH (p:Provision) WHERE p.type = 'standard' RETURN p.id LIMIT 1",
+        ):
             sources.append(STANDARDS)
     return sources
 
@@ -74,6 +65,8 @@ def neighbourhood(
     omitted: set[str] = set()
 
     with connect(db_path) as conn:
+        if conn is None:
+            return {"nodes": [], "edges": [], "omitted": 0}
         found = dict(rows(
             conn, "MATCH (p:Provision) WHERE p.id IN $ids RETURN p.id, p.title",
             {"ids": list(start_ids)},
@@ -124,45 +117,6 @@ def neighbourhood(
                 ]
 
     return {"nodes": list(nodes.values()), "edges": edges, "omitted": len(omitted)}
-
-
-def selection_text(
-    nodes: list[dict], db_path: str, limit: int,
-) -> tuple[str, list[str], list[str]]:
-    """
-    The text of the selected provisions, nearest first, within *limit*
-    characters.  A provision is included whole or left out, except that a
-    starting provision too long to fit is shortened.
-
-    Returns (text, ids left out, ids shortened).
-    """
-    if not nodes:
-        return "", [], []
-    ordered = sorted(nodes, key=lambda n: (n["depth"], n["id"]))
-    with connect(db_path) as conn:
-        bodies = dict(rows(
-            conn, "MATCH (p:Provision) WHERE p.id IN $ids RETURN p.id, p.body",
-            {"ids": [n["id"] for n in ordered]},
-        ))
-
-    blocks: list[str] = []
-    left_out: list[str] = []
-    shortened: list[str] = []
-    used = 0
-    for node in ordered:
-        block = f"{node['title']}  [{node['id']}]\n{bodies.get(node['id'], '')}"
-        room = limit - used - (2 if blocks else 0)
-        if len(block) > room:
-            marker = " […shortened]"
-            if node["depth"] == 0 and room > 500:
-                block = block[:room - len(marker)] + marker
-                shortened.append(node["id"])
-            else:
-                left_out.append(node["id"])
-                continue
-        used += len(block) + (2 if blocks else 0)
-        blocks.append(block)
-    return "\n\n".join(blocks), left_out, shortened
 
 
 # ── Drawing ───────────────────────────────────────────────────────────────────
@@ -235,7 +189,7 @@ def render_svg(graph: dict, selected: set[str], sources: list[str]) -> str:
     for node in graph["nodes"]:
         x, y = place[node["id"]]
         on = node["id"] in selected
-        label = short_label(node["id"], node["title"])
+        label = short_label(node["id"])
         if len(label) > 26:
             label = label[:25] + "…"
         fill = colour.get(source_key(node["id"]), "#e5e7eb") if on else "#f9fafb"
@@ -243,7 +197,7 @@ def render_svg(graph: dict, selected: set[str], sources: list[str]) -> str:
         dash = "" if on else ' stroke-dasharray="4 3"'
         weight = 2.5 if node["depth"] == 0 and on else 1
         out.append(
-            f'<g><title>{html.escape(node["title"])}'
+            f'<g><title>{html.escape(long_label(node["id"], node["title"]))}'
             f'{"" if on else " (not selected)"}</title>'
             f'<rect x="{x}" y="{y}" width="{_BOX_W}" height="{_BOX_H}" rx="6" '
             f'fill="{fill}" stroke="{border}" stroke-width="{weight}"{dash}/>'

@@ -1,16 +1,18 @@
-"""Read-side queries over the legal knowledge graph."""
+"""Read-only graph queries used by both LexLocal and LexGraph."""
 
 import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from graph.citations import extract_citations, provision_id
-from graph.schema import REL_TABLES, connect, rows
+from graph.citations import extract_citations, known_cfr_parts, provision_id
+from graph.schema import connect, rows
 
-_MAX_NODES = 200
-_MAX_LINKED_IN_TEXT = 15
-_MAX_LINKED_CHARS = 1_500
+MAX_VIEW_NODES = 200
+# Largest research scope after expansion; far above what is drawn
+MAX_SCOPE_IDS = 5_000
+_FIELDS = ("id", "cite", "title", "source", "url")
+_RETURN = ", ".join(f"p.{f}" for f in _FIELDS)
 
 _STOPWORDS = frozenset(
     "a an and are as at be by does do for from how in is it its of on or shall "
@@ -21,174 +23,199 @@ _STOPWORDS = frozenset(
 )
 
 
-def traverse_from_provision(provision_id: str, hops: int, db_path: str) -> dict:
-    """
-    Walk up to *hops* relationships out from a provision, following every
-    relationship type in either direction.
-
-    Returns {"nodes": [{id, label, kind, depth}], "edges": [{source, target,
-    type}]}; both lists are empty when the provision is not in the graph.
-    """
-    nodes: dict[str, dict] = {}
-    edges: dict[tuple[str, str, str], dict] = {}
-
-    with connect(db_path) as conn:
-        start = rows(
-            conn, "MATCH (p:Provision {id: $id}) RETURN p.title",
-            {"id": provision_id},
-        )
-        if not start:
-            return {"nodes": [], "edges": []}
-        nodes[provision_id] = {
-            "id": provision_id, "label": start[0][0], "kind": "Provision", "depth": 0,
-        }
-        frontier = [provision_id]
-        for depth in range(1, max(hops, 0) + 1):
-            next_frontier: list[str] = []
-            for rel, (src, dst) in REL_TABLES.items():
-                src_label = "term" if src == "Definition" else "title"
-                dst_label = "term" if dst == "Definition" else "title"
-                found = rows(
-                    conn,
-                    f"MATCH (a:{src})-[:{rel}]->(b:{dst}) "
-                    "WHERE a.id IN $ids OR b.id IN $ids "
-                    f"RETURN a.id, a.{src_label}, b.id, b.{dst_label} "
-                    "ORDER BY a.id, b.id",
-                    {"ids": frontier},
-                )
-                for a_id, a_label, b_id, b_label in found:
-                    for node_id, label, kind in ((a_id, a_label, src), (b_id, b_label, dst)):
-                        if node_id not in nodes and len(nodes) < _MAX_NODES:
-                            nodes[node_id] = {
-                                "id": node_id, "label": label, "kind": kind,
-                                "depth": depth,
-                            }
-                            next_frontier.append(node_id)
-                    if a_id in nodes and b_id in nodes:
-                        edges[(a_id, rel, b_id)] = {
-                            "source": a_id, "target": b_id, "type": rel,
-                        }
-            if not next_frontier:
-                break
-            frontier = next_frontier
-
-    return {"nodes": list(nodes.values()), "edges": list(edges.values())}
-
-
-def get_provision_text(
-    provision_id: str, db_path: str, allowed: set[str] | None = None,
-) -> str:
-    """
-    The full text of a provision followed by the provisions it cites or
-    incorporates (one hop).  Returns "" when the provision is not in the graph.
-    When *allowed* is given, only linked provisions in it are appended.
-    """
-    with connect(db_path) as conn:
-        main = rows(
-            conn, "MATCH (p:Provision {id: $id}) RETURN p.title, p.body",
-            {"id": provision_id},
-        )
-        if not main:
-            return ""
-        linked = []
-        for rel, heading in (("CITES", "Cites"), ("INCORPORATES", "Incorporates")):
-            for row in rows(
-                conn,
-                f"MATCH (:Provision {{id: $id}})-[:{rel}]->(b:Provision) "
-                "RETURN b.id, b.title, b.body ORDER BY b.id",
-                {"id": provision_id},
-            ):
-                if allowed is None or row[0] in allowed:
-                    linked.append((heading, *row))
-
-    title, body = main[0]
-    out = [f"{title}  [{provision_id}]\n{body}"]
-    for heading, linked_id, linked_title, linked_body in linked[:_MAX_LINKED_IN_TEXT]:
-        text = linked_body or ""
-        if len(text) > _MAX_LINKED_CHARS:
-            text = text[:_MAX_LINKED_CHARS] + " […]"
-        out.append(f"--- {heading}: {linked_title}  [{linked_id}] ---\n{text}")
-    if len(linked) > _MAX_LINKED_IN_TEXT:
-        out.append("Also linked: " + ", ".join(l[1] for l in linked[_MAX_LINKED_IN_TEXT:]))
-    return "\n\n".join(out)
-
-
-def _summaries(
-    conn, where: str, params: dict, limit: int, order: str = "p.id",
-    allowed: list[str] | None = None,
-) -> list[dict]:
-    if allowed is not None:
-        where = f"({where}) AND p.id IN $allowed"
-        params = {**params, "allowed": list(allowed)}
-    return [
-        {"id": r[0], "title": r[1], "source": r[2], "url": r[3]}
-        for r in rows(
-            conn,
-            f"MATCH (p:Provision) WHERE {where} "
-            f"RETURN p.id, p.title, p.source, p.url ORDER BY {order} LIMIT {int(limit)}",
-            params,
-        )
-    ]
+def _provision(row: list) -> dict:
+    return {f: (value or "") for f, value in zip(_FIELDS, row)}
 
 
 def search_provisions(
     query_text: str,
     db_path: str,
-    limit: int = 20,
+    source: str | None = None,      # "USC" | "CFR" | None for both
+    title_num: int | None = None,
+    part_num: int | None = None,
+    limit: int = 50,
     allowed: list[str] | None = None,
 ) -> list[dict]:
     """
-    Search provisions.  Results are ordered: provisions cited in the query, then
-    those containing the whole phrase, then those matching most of its keywords.
-    When *allowed* is given, only those provision ids are searched.
+    Search citations, headings and defined terms.  Results are ordered:
+    provisions cited in the query, then those whose citation or heading contains
+    the whole query, then those matching its keywords.  When *allowed* is given,
+    only those provision ids are searched.
     """
     query_text = (query_text or "").strip()
     if not query_text or (allowed is not None and not allowed):
         return []
+
+    filters, base = [], {}
+    if source:
+        filters.append("p.source = $source")
+        base["source"] = source
+    if title_num is not None:
+        filters.append("p.title_num = $title_num")
+        base["title_num"] = int(title_num)
+    if part_num is not None:
+        filters.append("p.part_num = $part_num")
+        base["part_num"] = int(part_num)
+    if allowed is not None:
+        filters.append("p.id IN $allowed")
+        base["allowed"] = list(allowed)
+
     results: dict[str, dict] = {}
 
-    def add(found: list[dict]) -> None:
-        for item in found:
-            if len(results) < limit:
-                results.setdefault(item["id"], item)
-
     with connect(db_path) as conn:
-        from graph.doc_citations import known_cfr_parts
-        for citation in extract_citations(query_text, known_parts=known_cfr_parts()):
-            add(_summaries(
-                conn, "p.id = $id", {"id": provision_id(*citation)}, 1,
-                allowed=allowed,
-            ))
+        if conn is None:
+            return []
 
-        add(_summaries(
-            conn,
-            "lower(p.title) CONTAINS $q OR lower(p.body) CONTAINS $q",
-            {"q": query_text.lower()}, limit,
-            order="CASE WHEN lower(p.title) CONTAINS $q THEN 0 ELSE 1 END, p.id",
-            allowed=allowed,
-        ))
+        def add(condition: str, params: dict, order: str = "p.id") -> None:
+            if len(results) >= limit:
+                return
+            where = " AND ".join([f"({condition})", *filters])
+            for row in rows(
+                conn,
+                f"MATCH (p:Provision) WHERE {where} RETURN {_RETURN} "
+                f"ORDER BY {order} LIMIT {int(limit)}",
+                {**base, **params},
+            ):
+                if len(results) < limit:
+                    results.setdefault(row[0], _provision(row))
+
+        cited = [
+            provision_id(*c)
+            for c in extract_citations(query_text, known_parts=known_cfr_parts())
+        ]
+        for pid in cited:
+            add("p.id = $id", {"id": pid})
+
+        add(
+            "lower(p.cite) CONTAINS $q OR lower(p.title) CONTAINS $q",
+            {"q": query_text.lower()},
+            order="CASE WHEN lower(p.cite) CONTAINS $q THEN 0 ELSE 1 END, "
+                  "size(p.cite), p.id",
+        )
 
         words = [
             w for w in dict.fromkeys(re.findall(r"[a-z][a-z\-]{2,}", query_text.lower()))
             if w not in _STOPWORDS
         ][:8]
-        if words and len(results) < limit:
+        if words:
+            # Provisions that define one of the words
+            if len(results) < limit:
+                where = " AND ".join(["lower(d.term) IN $words", *filters])
+                for row in rows(
+                    conn,
+                    f"MATCH (p:Provision)-[:DEFINES]->(d:Definition) WHERE {where} "
+                    f"RETURN DISTINCT {_RETURN} ORDER BY p.id LIMIT 5",
+                    {**base, "words": words},
+                ):
+                    if len(results) < limit:
+                        results.setdefault(row[0], _provision(row))
             params = {f"w{i}": w for i, w in enumerate(words)}
-            # A title hit outweighs a body hit
-            score = " + ".join(
-                f"CASE WHEN lower(p.title) CONTAINS $w{i} THEN 3 ELSE 0 END + "
-                f"CASE WHEN lower(p.body) CONTAINS $w{i} THEN 1 ELSE 0 END"
-                for i in range(len(words))
-            )
             matched = " + ".join(
-                f"CASE WHEN lower(p.title) CONTAINS $w{i} OR "
-                f"lower(p.body) CONTAINS $w{i} THEN 1 ELSE 0 END"
+                f"CASE WHEN lower(p.title) CONTAINS $w{i} THEN 1 ELSE 0 END"
                 for i in range(len(words))
             )
-            needed = (len(words) + 1) // 2
-            add(_summaries(
-                conn, f"({matched}) >= {needed}", params, limit,
-                order=f"({score}) DESC, p.id", allowed=allowed,
-            ))
+            # Headings are short, so require fewer of the words than there are
+            needed = max(1, min(2, (len(words) + 1) // 2))
+            add(f"({matched}) >= {needed}", params, order=f"({matched}) DESC, p.id")
 
     return list(results.values())
+
+
+def get_provisions(provision_ids: list[str], db_path: str) -> list[dict]:
+    """The provisions with these ids that are in the graph, in the order given."""
+    if not provision_ids:
+        return []
+    with connect(db_path) as conn:
+        if conn is None:
+            return []
+        found = {
+            r[0]: _provision(r) for r in rows(
+                conn, f"MATCH (p:Provision) WHERE p.id IN $ids RETURN {_RETURN}",
+                {"ids": list(provision_ids)},
+            )
+        }
+    return [found[i] for i in dict.fromkeys(provision_ids) if i in found]
+
+
+def get_neighbors(
+    provision_ids: list[str],
+    db_path: str,
+    hops: int = 1,
+    limit_per_node: int = 20,
+) -> dict:
+    """
+    Traverse outward from provision_ids up to hops steps.
+    Returns {"nodes": [...], "edges": [...]} for rendering.  At most 200 nodes.
+    With hops=0, returns just those provisions and the links among them.
+    """
+    seeds = list(dict.fromkeys(provision_ids))
+    nodes = {p["id"]: p for p in get_provisions(seeds[:MAX_VIEW_NODES], db_path)}
+    edges: dict[tuple[str, str, str], dict] = {}
+    if not nodes:
+        return {"nodes": [], "edges": []}
+
+    with connect(db_path) as conn:
+        frontier = list(nodes)
+        for _ in range(max(hops, 0)):
+            if not frontier:
+                break
+            next_frontier: list[str] = []
+            taken: dict[str, int] = {}
+            for row in rows(
+                conn,
+                "MATCH (a:Provision)-[r]->(p:Provision) WHERE a.id IN $ids "
+                f"RETURN a.id, label(r), {_RETURN} ORDER BY a.id, p.id",
+                {"ids": frontier},
+            ):
+                origin, rel, found = row[0], row[1], _provision(row[2:])
+                if taken.get(origin, 0) >= limit_per_node:
+                    continue
+                if found["id"] not in nodes:
+                    if len(nodes) >= MAX_VIEW_NODES:
+                        continue
+                    nodes[found["id"]] = found
+                    next_frontier.append(found["id"])
+                taken[origin] = taken.get(origin, 0) + 1
+            frontier = next_frontier
+        # Every link among the provisions shown
+        for a, rel, b in rows(
+            conn,
+            "MATCH (a:Provision)-[r]->(b:Provision) "
+            "WHERE a.id IN $ids AND b.id IN $ids "
+            "RETURN a.id, label(r), b.id ORDER BY a.id, b.id",
+            {"ids": list(nodes)},
+        ):
+            edges[(a, rel, b)] = {"from": a, "to": b, "label": rel}
+
+    return {"nodes": list(nodes.values()), "edges": list(edges.values())}
+
+
+def scope_to_lancedb_filter(scope_ids: list[str], hops: int, db_path: str) -> list[str]:
+    """
+    Expand scope_ids by hops (following links outward) and return every
+    provision id the agent may retrieve text for.  The scope ids are always
+    included, even if the graph does not hold them.  This is not subject to the
+    drawing limits of get_neighbors.
+    """
+    if not scope_ids:
+        return []
+    allowed = dict.fromkeys(scope_ids)
+    with connect(db_path) as conn:
+        frontier = list(allowed) if conn is not None else []
+        for _ in range(max(hops, 0)):
+            if not frontier or len(allowed) >= MAX_SCOPE_IDS:
+                break
+            found = [
+                r[0] for r in rows(
+                    conn,
+                    "MATCH (a:Provision)-[]->(b:Provision) WHERE a.id IN $ids "
+                    "RETURN DISTINCT b.id ORDER BY b.id",
+                    {"ids": frontier},
+                )
+            ]
+            frontier = []
+            for pid in found:
+                if pid not in allowed and len(allowed) < MAX_SCOPE_IDS:
+                    allowed[pid] = None
+                    frontier.append(pid)
+    return list(allowed)

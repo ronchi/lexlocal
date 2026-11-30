@@ -14,16 +14,23 @@ SETTINGS_FILE     = DATA_DIR / "settings.json"
 LANCEDB_DIR = str(DATA_DIR / "lancedb")
 Path(LANCEDB_DIR).mkdir(exist_ok=True)
 
-# Legal knowledge graph (LadybugDB, the maintained successor to Kuzu).  The
-# KUZU_* name is kept so the setting matches the original design document.
-KUZU_DIR = str(DATA_DIR / "kuzu_graph")
-Path(KUZU_DIR).mkdir(exist_ok=True)
+# BACKUP: copy data/lancedb/ for the vector store; copy data/ladybug_graph/ for
+# the legal graph.  LexGraph writes the graph; LexLocal only reads it.
+LADYBUG_DIR = str(DATA_DIR / "ladybug_graph")
+Path(LADYBUG_DIR).mkdir(exist_ok=True)
 
 GRAPH_REGISTRY_FILE = DATA_DIR / "graph_registry.json"
 
-# Saved research plans (mind maps), one JSON file per plan
+# Saved research plans (mind maps) and exported research scopes
 PLANS_DIR = DATA_DIR / "plans"
 PLANS_DIR.mkdir(exist_ok=True)
+
+# Statute and regulation XML saved by LexGraph.  Add this folder as a knowledge
+# base to give the assistant the text of the provisions in the graph.
+LEGAL_SOURCES_DIR = DATA_DIR / "legal_sources"
+
+# Replace this file to show your own logo in the upper-left corner
+LOGO_FILE = APP_DIR / "assets" / "Logo.png"
 
 DEFAULT_OLLAMA_BASE = "http://localhost:11434"
 DEFAULT_EMBED_MODEL = "nomic-embed-text"

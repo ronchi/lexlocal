@@ -1,0 +1,493 @@
+"""
+LexGraph — browse, search and scope the statutory / regulatory knowledge graph.
+
+    Run with:  python lexgraph/app.py        (or: uv run lexgraph/app.py)
+
+LexGraph loads statutes and regulations into data/ladybug_graph/ and exports
+research scopes that LexLocal can import.
+
+Copyright, 2026 by Ronald L. Chichester
+This application is distributed under the MIT license.
+"""
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import gradio as gr
+import pandas as pd
+
+from config import LADYBUG_DIR, LEGAL_SOURCES_DIR, PLANS_DIR, load_graph_registry
+from graph.citations import PHMSA_PARTS
+from graph.query import MAX_VIEW_NODES, get_neighbors, get_provisions, search_provisions
+from graph.scope import ScopeError, load_scope, save_scope
+from graph.store import delete_source, set_aside_old_registry
+from graph.visualize import render_graph_html
+from ui_common import REDRAW_TABLES_JS, header_html, parse_numbers, stream_job
+
+DEFAULT_PORT = 7861
+_RESULT_COLUMNS = ["✓", "ID", "Citation", "Title", "Source"]
+_SCOPE_COLUMNS = ["ID", "Citation", "Title"]
+_EMPTY_GRAPH = {"nodes": [], "edges": []}
+# Make the ✓ boxes visible and keep the table's cell menu from covering them
+_CSS = """
+footer { display: none !important; }
+.lx-results input[type=checkbox] { border: 2px solid #4b5563 !important; }
+.lx-results .cell-menu-button { display: none !important; }
+"""
+
+
+def _results_frame(matches: list[dict]) -> pd.DataFrame:
+    return pd.DataFrame(
+        [[False, m["id"], m["cite"], m["title"], m["source"]] for m in matches],
+        columns=_RESULT_COLUMNS,
+    )
+
+
+def _scope_frame(scope: list[str]) -> pd.DataFrame:
+    known = {p["id"]: p for p in get_provisions(scope, LADYBUG_DIR)}
+    return pd.DataFrame(
+        [
+            [i, known[i]["cite"], known[i]["title"]] if i in known
+            else [i, "(not in this graph)", ""]
+            for i in scope
+        ],
+        columns=_SCOPE_COLUMNS,
+    )
+
+
+def _status_frame() -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            [key, entry.get("count", 0),
+             str(entry.get("ingested_at", "")).replace("T", " ")]
+            for key, entry in sorted(load_graph_registry().items())
+        ],
+        columns=["Source", "Provisions", "Indexed At"],
+    )
+
+
+def merge_graph(current: dict, added: dict) -> tuple[dict, int]:
+    """
+    Add *added* to the view without removing anything, up to the node limit.
+    Returns (graph, number of provisions that did not fit).
+    """
+    nodes = {n["id"]: n for n in current["nodes"]}
+    omitted = 0
+    for node in added["nodes"]:
+        if node["id"] in nodes or len(nodes) < MAX_VIEW_NODES:
+            nodes[node["id"]] = node
+        else:
+            omitted += 1
+    edges = {
+        (e["from"], e["to"], e["label"]): e
+        for e in [*current["edges"], *added["edges"]]
+        if e["from"] in nodes and e["to"] in nodes
+    }
+    return {"nodes": list(nodes.values()), "edges": list(edges.values())}, omitted
+
+
+def _with_links(graph: dict) -> dict:
+    """Include links between provisions that arrived in separate steps."""
+    if not graph["nodes"]:
+        return graph
+    links = get_neighbors([n["id"] for n in graph["nodes"]], LADYBUG_DIR, hops=0)
+    return {"nodes": graph["nodes"], "edges": links["edges"]}
+
+
+def _draw(graph: dict, scope: list[str]) -> str:
+    return render_graph_html(graph, highlight_ids=set(scope), height="640px")
+
+
+def _title(graph: dict, scope: list[str], note: str = "") -> str:
+    if not graph["nodes"]:
+        return note
+    shown = {n["id"] for n in graph["nodes"]}
+    text = (
+        f"**{len(graph['nodes'])}** provision(s) shown (limit {MAX_VIEW_NODES}) · "
+        f"**{len(shown & set(scope))}** of them in scope, drawn in red."
+    )
+    return f"{note}\n\n{text}" if note else text
+
+
+def build_ui() -> gr.Blocks:
+    with gr.Blocks(title="LexGraph — Legal Provision Graph") as demo:
+        header = gr.HTML()
+        _graph = gr.State(dict(_EMPTY_GRAPH))
+        _scope = gr.State([])
+        _scope_selected = gr.State("")
+
+        with gr.Row():
+            # ── Controls ──────────────────────────────────────────────────
+            with gr.Column(scale=35, min_width=360):
+                with gr.Accordion("⬇ Load Legal Sources", open=False):
+                    usc_titles_tb = gr.Textbox(
+                        label="USC titles",
+                        placeholder="Title numbers, comma-separated, e.g. 26, 49",
+                    )
+                    usc_btn = gr.Button("Load USC Titles", variant="primary")
+                    cfr_title_tb = gr.Textbox(label="CFR title", placeholder="49")
+                    cfr_parts_tb = gr.Textbox(
+                        label="CFR parts",
+                        placeholder="Parts, comma-separated; blank = all",
+                    )
+                    phmsa_btn = gr.Button("🔧 PHMSA Preset (49 CFR 191–199)")
+                    cfr_btn = gr.Button("Load CFR Parts", variant="primary")
+                    ingest_log = gr.Textbox(
+                        label="Loading log", lines=6, interactive=False,
+                    )
+                    gr.Markdown(
+                        "The graph holds citations and links only. The text of "
+                        f"what you load is saved in `{LEGAL_SOURCES_DIR}`; add "
+                        "that folder as a knowledge base in LexLocal (file type "
+                        "**Statute XML**) so the assistant can read it."
+                    )
+
+                gr.Markdown("### Search & Filter")
+                search_tb = gr.Textbox(
+                    show_label=False,
+                    placeholder="Search citation or keyword (e.g. '192.611' or 'plastic pipe')",
+                )
+                with gr.Row():
+                    source_dd = gr.Dropdown(
+                        ["All Sources", "USC", "CFR"], value="All Sources",
+                        label="Source",
+                    )
+                    title_filter_tb = gr.Textbox(
+                        label="Title", placeholder="Title number (optional)",
+                    )
+                    part_filter_tb = gr.Textbox(
+                        label="Part", placeholder="Part number (optional, CFR only)",
+                    )
+                hops_sl = gr.Slider(
+                    0, 3, value=1, step=1, label="Expand neighbors (hops)",
+                )
+                search_btn = gr.Button("🔍 Search", variant="primary")
+                results_df = gr.Dataframe(
+                    value=_results_frame([]), headers=_RESULT_COLUMNS,
+                    datatype=["bool", "str", "str", "str", "str"],
+                    interactive=True, static_columns=[1, 2, 3, 4], wrap=True,
+                    column_widths=["14%", "25%", "24%", "24%", "13%"],
+                    elem_classes=["lx-results"],
+                )
+                with gr.Row():
+                    add_to_scope_btn = gr.Button("➕ Add Checked to Scope")
+                    clear_scope_btn = gr.Button("✕ Clear Scope")
+
+                gr.Markdown("### Scope")
+                scope_df = gr.Dataframe(
+                    value=pd.DataFrame(columns=_SCOPE_COLUMNS),
+                    headers=_SCOPE_COLUMNS, interactive=False, wrap=True,
+                )
+                scope_msg = gr.Markdown("Click a row to select it for removal.")
+                remove_from_scope_btn = gr.Button("Remove Selected")
+                scope_hops_sl = gr.Slider(
+                    1, 3, value=1, step=1, label="Agent retrieval hops from scope",
+                )
+                note_tb = gr.Textbox(label="Note (optional)", placeholder="Matter or purpose")
+                export_btn = gr.Button("💾 Export Scope to File", variant="primary")
+                export_status = gr.Markdown("")
+                with gr.Row():
+                    import_tb = gr.Textbox(
+                        show_label=False, scale=3,
+                        placeholder="Path to a scope file to reopen",
+                    )
+                    import_btn = gr.Button("Load Scope File", scale=1)
+
+                gr.Markdown("### Graph Status")
+                status_df = gr.Dataframe(
+                    value=_status_frame(), interactive=False, wrap=True,
+                )
+                refresh_status_btn = gr.Button("↺ Refresh")
+                delete_source_tb = gr.Textbox(
+                    show_label=False,
+                    placeholder="Source ID to delete (e.g. CFR-49)",
+                )
+                delete_source_btn = gr.Button("🗑 Delete Source", variant="stop")
+                delete_status = gr.Markdown("")
+
+            # ── Graph view ────────────────────────────────────────────────
+            with gr.Column(scale=65, min_width=420):
+                graph_title_md = gr.Markdown("")
+                graph_html = gr.HTML(_draw(_EMPTY_GRAPH, []))
+                with gr.Row():
+                    expand_node_tb = gr.Textbox(
+                        show_label=False, scale=4,
+                        placeholder="Provision ID to expand (click a node to copy its ID)",
+                    )
+                    expand_btn = gr.Button("Expand Node", scale=1)
+                    clear_graph_btn = gr.Button("✕ Clear Graph View", scale=1)
+
+        demo.load(
+            lambda: header_html(
+                "LexGraph — Legal Provision Graph",
+                "Browse statutes and regulations, and choose the scope of your research.",
+            ),
+            outputs=[header],
+        )
+
+        # ── Loading sources ───────────────────────────────────────────────
+        phmsa_btn.click(
+            lambda: ("49", ", ".join(str(p) for p in PHMSA_PARTS[49])),
+            outputs=[cfr_title_tb, cfr_parts_tb],
+        )
+
+        def usc_fn(titles_text):
+            try:
+                titles = parse_numbers(titles_text)
+            except ValueError as exc:
+                yield f"⚠ {exc}"
+                return
+            if not titles:
+                yield "⚠ Enter at least one title number."
+                return
+
+            def job(log):
+                from graph.usc_ingestion import download_usc_title
+                for title in titles:
+                    try:
+                        download_usc_title(title, LADYBUG_DIR, log)
+                    except Exception as exc:
+                        log(f"✗ Title {title} failed: {exc}")
+
+            yield from stream_job(job)
+
+        def cfr_fn(title_text, parts_text):
+            try:
+                titles = parse_numbers(title_text)
+                parts = parse_numbers(parts_text)
+            except ValueError as exc:
+                yield f"⚠ {exc}"
+                return
+            if len(titles) != 1:
+                yield "⚠ Enter exactly one title number."
+                return
+
+            def job(log):
+                from graph.cfr_ingestion import download_cfr_parts
+                download_cfr_parts(titles[0], parts or None, LADYBUG_DIR, log)
+
+            yield from stream_job(job)
+
+        for button, fn, inputs in (
+            (usc_btn, usc_fn, [usc_titles_tb]),
+            (cfr_btn, cfr_fn, [cfr_title_tb, cfr_parts_tb]),
+        ):
+            button.click(
+                fn, inputs=inputs, outputs=[ingest_log], concurrency_id="graph-write",
+            ).then(_status_frame, outputs=[status_df]).then(fn=None, js=REDRAW_TABLES_JS)
+
+        # ── Search, expand and clear ──────────────────────────────────────
+        def search_fn(query, source, title_text, part_text, hops, graph, scope):
+            def nothing(message):
+                return (_results_frame([]), graph, _draw(graph, scope),
+                        _title(graph, scope, message))
+
+            if not (query or "").strip():
+                return nothing("⚠ Enter a citation or keywords to search for.")
+            try:
+                title_num = parse_numbers(title_text)
+                part_num = parse_numbers(part_text)
+                matches = search_provisions(
+                    query, LADYBUG_DIR,
+                    source=None if source == "All Sources" else source,
+                    title_num=title_num[0] if title_num else None,
+                    part_num=part_num[0] if part_num else None,
+                )
+                if not matches:
+                    return nothing(
+                        "⚠ Nothing found." if load_graph_registry()
+                        else "⚠ The graph is empty. Load legal sources first."
+                    )
+                found = get_neighbors(
+                    [m["id"] for m in matches], LADYBUG_DIR, hops=int(hops),
+                )
+                merged, omitted = merge_graph(graph, found)
+                merged = _with_links(merged)
+            except Exception as exc:
+                return nothing(f"⚠ Search failed: {exc}")
+            note = f"{len(matches)} match(es) for “{query.strip()}”."
+            if omitted:
+                note += f" {omitted} provision(s) did not fit; clear the view to see them."
+            return (_results_frame(matches), merged, _draw(merged, scope),
+                    _title(merged, scope, note))
+
+        _search_inputs = [search_tb, source_dd, title_filter_tb, part_filter_tb,
+                          hops_sl, _graph, _scope]
+        _search_outputs = [results_df, _graph, graph_html, graph_title_md]
+        for trigger in (search_btn.click, search_tb.submit):
+            trigger(search_fn, inputs=_search_inputs, outputs=_search_outputs).then(
+                fn=None, js=REDRAW_TABLES_JS,
+            )
+
+        def expand_fn(node_id, hops, graph, scope):
+            node_id = (node_id or "").strip()
+            if not node_id:
+                return graph, gr.update(), _title(graph, scope, "⚠ Enter a provision ID.")
+            try:
+                found = get_neighbors([node_id], LADYBUG_DIR, hops=max(int(hops), 1))
+                if not found["nodes"]:
+                    return graph, gr.update(), _title(
+                        graph, scope, f"⚠ `{node_id}` is not in the graph.")
+                merged, omitted = merge_graph(graph, found)
+                merged = _with_links(merged)
+            except Exception as exc:
+                return graph, gr.update(), _title(graph, scope, f"⚠ Expand failed: {exc}")
+            note = f"Expanded `{node_id}`."
+            if omitted:
+                note += f" {omitted} provision(s) did not fit."
+            return merged, _draw(merged, scope), _title(merged, scope, note)
+
+        for trigger in (expand_btn.click, expand_node_tb.submit):
+            trigger(
+                expand_fn, inputs=[expand_node_tb, hops_sl, _graph, _scope],
+                outputs=[_graph, graph_html, graph_title_md],
+            )
+
+        clear_graph_btn.click(
+            lambda: (dict(_EMPTY_GRAPH), _draw(_EMPTY_GRAPH, []), ""),
+            outputs=[_graph, graph_html, graph_title_md],
+        )
+
+        # ── Scope ─────────────────────────────────────────────────────────
+        _scope_outputs = [_scope, scope_df, _scope_selected, scope_msg,
+                          _graph, graph_html, graph_title_md]
+
+        def scope_result(scope, graph, message):
+            """Everything that changes when the scope does."""
+            # Scope provisions are always part of the view
+            missing = [i for i in scope if i not in {n["id"] for n in graph["nodes"]}]
+            if missing:
+                found = get_provisions(missing, LADYBUG_DIR)
+                graph, _ = merge_graph(graph, {"nodes": found, "edges": []})
+                graph = _with_links(graph)
+            return (scope, _scope_frame(scope), "", message, graph,
+                    _draw(graph, scope), _title(graph, scope))
+
+        def add_fn(results, scope, graph):
+            checked = [
+                str(row[1]) for row in results.itertuples(index=False)
+                if str(row[0]).lower() in ("true", "1") and str(row[1]).strip()
+            ]
+            if not checked:
+                return scope_result(scope, graph, "⚠ Tick the ✓ box of a search result first.")
+            added = [i for i in checked if i not in scope]
+            return scope_result(
+                [*scope, *added], graph, f"Added {len(added)} provision(s).",
+            )
+
+        add_to_scope_btn.click(
+            add_fn, inputs=[results_df, _scope, _graph], outputs=_scope_outputs,
+        ).then(fn=None, js=REDRAW_TABLES_JS)
+
+        def select_fn(evt: gr.SelectData):
+            row = evt.row_value or []
+            key = str(row[0]) if row else ""
+            return key, (f"Selected: `{key}`" if key
+                         else "Click a row to select it for removal.")
+
+        scope_df.select(select_fn, outputs=[_scope_selected, scope_msg])
+
+        def remove_fn(selected, scope, graph):
+            if selected not in scope:
+                return scope_result(scope, graph, "⚠ Click a scope row first.")
+            return scope_result(
+                [i for i in scope if i != selected], graph, f"Removed `{selected}`.",
+            )
+
+        remove_from_scope_btn.click(
+            remove_fn, inputs=[_scope_selected, _scope, _graph], outputs=_scope_outputs,
+        ).then(fn=None, js=REDRAW_TABLES_JS)
+
+        clear_scope_btn.click(
+            lambda graph: scope_result([], graph, "Scope cleared."),
+            inputs=[_graph], outputs=_scope_outputs,
+        ).then(fn=None, js=REDRAW_TABLES_JS)
+
+        def export_fn(scope, hops, note):
+            if not scope:
+                return "⚠ The scope is empty."
+            try:
+                path = save_scope(scope, int(hops), PLANS_DIR, (note or "").strip())
+            except (OSError, ScopeError) as exc:
+                return f"⚠ Could not export: {exc}"
+            return f"✓ Exported {len(scope)} provision(s) to `{path}`"
+
+        export_btn.click(
+            export_fn, inputs=[_scope, scope_hops_sl, note_tb], outputs=[export_status],
+        )
+
+        def import_fn(path, scope, graph, hops, note):
+            try:
+                loaded = load_scope(path)
+            except (OSError, ScopeError) as exc:
+                return (*scope_result(scope, graph, f"⚠ {exc}"), hops, note)
+            ids = loaded["scope_ids"]
+            return (
+                *scope_result(ids, graph, f"Loaded {len(ids)} provision(s)."),
+                loaded["hops"], loaded["note"],
+            )
+
+        import_btn.click(
+            import_fn, inputs=[import_tb, _scope, _graph, scope_hops_sl, note_tb],
+            outputs=[*_scope_outputs, scope_hops_sl, note_tb],
+        ).then(fn=None, js=REDRAW_TABLES_JS)
+
+        # ── Graph status ──────────────────────────────────────────────────
+        for trigger in (refresh_status_btn.click, demo.load):
+            trigger(_status_frame, outputs=[status_df]).then(fn=None, js=REDRAW_TABLES_JS)
+
+        def delete_fn(key, scope):
+            try:
+                count = delete_source(key, LADYBUG_DIR)
+            except KeyError as exc:
+                return (_status_frame(), f"⚠ {exc.args[0]}", gr.update(),
+                        gr.update(), gr.update(), gr.update())
+            except Exception as exc:
+                return (_status_frame(), f"⚠ Could not delete: {exc}", gr.update(),
+                        gr.update(), gr.update(), gr.update())
+            # The view may show deleted provisions, so start it again
+            return (
+                _status_frame(),
+                f"✓ Deleted **{key.strip().upper()}** ({count:,} provision(s)).",
+                dict(_EMPTY_GRAPH), _draw(_EMPTY_GRAPH, []), "", _scope_frame(scope),
+            )
+
+        delete_source_btn.click(
+            delete_fn, inputs=[delete_source_tb, _scope],
+            outputs=[status_df, delete_status, _graph, graph_html, graph_title_md,
+                     scope_df],
+            concurrency_id="graph-write",
+        ).then(fn=None, js=REDRAW_TABLES_JS)
+
+    return demo
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="LexGraph legal provision graph")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    args = parser.parse_args()
+
+    old = set_aside_old_registry(LADYBUG_DIR)
+    if old:
+        print(f"Sources loaded by an earlier version are listed in data/{old}. "
+              "Load them again here to add them to the new graph.")
+    # Create the graph and its tables so LexLocal finds them
+    from graph.schema import connect
+    with connect(LADYBUG_DIR, read_only=False):
+        pass
+
+    build_ui().launch(
+        server_name=args.host,
+        server_port=args.port,
+        show_error=True,
+        theme=gr.themes.Soft(primary_hue="slate", neutral_hue="gray"),
+        css=_CSS,
+    )
+
+
+if __name__ == "__main__":
+    main()

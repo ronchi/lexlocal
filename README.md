@@ -35,7 +35,7 @@ LexLocal gives attorneys a private research assistant that can:
 
 ### 📚 Knowledge Bases
 - Create named, searchable collections from any folder of documents.
-- Supports PDF (native and scanned), `.docx`, `.xlsx`, `.odt`, `.txt`, and `.md`.
+- Supports PDF (native and scanned), `.docx`, `.xlsx`, `.odt`, `.txt`, `.md`, and statute XML.
 - Incremental re-indexing: only new or changed files are processed on subsequent runs.
 - Rename knowledge bases without re-indexing — existing embeddings are preserved.
 - Delete knowledge bases without affecting the original documents.
@@ -47,11 +47,29 @@ LexLocal gives attorneys a private research assistant that can:
 - Configurable model and temperature, saved independently from the Summarizer.
 - Grounded responses: if the answer isn't in your documents, the application says so.
 
+### 🗺 LexGraph (companion app)
+- A second application for loading and browsing the statute and regulation graph: `uv run lexgraph/app.py`, then open **http://localhost:7861**.
+- Load United States Code titles and CFR parts (with a one-click PHMSA preset for 49 CFR 191–199).
+- Search by citation or keyword, expand a provision's links, and tick the provisions that make up a **research scope**. Export it as a file for LexLocal.
+- The graph holds **citations, headings and links only, never statutory text**. LexGraph saves each download's XML in `data/legal_sources/`. For the assistant to read the law, add that folder as a knowledge base in LexLocal with the **Statute XML** file type.
+- Keyword search looks at citations, headings and defined terms, not the body of a section.
+- LexGraph writes the graph; LexLocal only reads it. They share `data/ladybug_graph/`, so both can run at once.
+
+### ⚖ Research Scope
+- On the **Knowledge Bases** tab, open **Research Scope** and load a file exported by LexGraph, or pick provisions on the **Graph Explorer** tab.
+- Retrieval keeps only passages that are the text of, or cite, a provision in the scope or one it links to (1–3 hops). Your own documents are included only where a passage cites such a provision.
+- When the assistant's knowledge-base search cites a provision (for example `49 C.F.R. § 192.611`), its text is looked up directly in your knowledge bases. With a scope active, only provisions within the scope are looked up this way, and a warning says if one falls outside it.
+- **A scope is not a hard limit.** If fewer than half the usual number of passages match, LexLocal searches everything and shows a warning above the answer. A legal graph search that finds nothing in the scope widens the same way. The model may also draw on its general training, so check its citations.
+- Knowledge bases indexed by an earlier version need **Force full re-index** before a scope can match them.
+- After each chat answer, **Provisions Considered** draws the provisions consulted and can save them as a scope file for LexGraph.
+
 ### 🕸 Graph Explorer
-- Draws the provisions loaded on the **Legal Sources** tab and how they cite and incorporate one another, starting from one or more provisions you choose.
-- Narrow the focus by source, by the number of links out from the start (1–4), and by unticking individual provisions. A diagram shows at most 60, nearest first.
-- **Send to Chat** attaches the selected provisions to your next questions. Up to 12,000 characters of their text is included, nearest first, and the tab lists any that will not fit.
-- Optionally limits the assistant's legal graph search to the selection. Knowledge bases ticked on the Chat tab are still searched, and the model may still draw on its general training, so check its citations.
+- Draws loaded provisions and how they cite and incorporate one another, starting from one or more provisions you choose.
+- Narrow the view by source, by the number of links out from the start (1–4), and by unticking individual provisions. A diagram shows at most 60, nearest first.
+- **Use as Research Scope** makes the ticked provisions the current scope.
+
+### 🖼 Your own logo
+- Replace `assets/Logo.png` with your image (same file name, PNG) and reload the page. It appears in the upper-left corner of both apps.
 
 ### 🏛 CourtListener Integration
 - Search by natural-language description (AI extracts structured parameters) or fill in fields manually.
@@ -207,6 +225,11 @@ uv run app.py --lan
 
 Then open your browser and go to: **http://localhost:7860**
 
+**To load and browse statutes and regulations**, run the companion app in a second terminal and open **http://localhost:7861**:
+```bash
+uv run lexgraph/app.py
+```
+
 > When running with `--lan`, share your machine's IP address with colleagues. They open `http://<your-ip>:7860` in any browser — no installation required on their end.
 
 ---
@@ -284,6 +307,7 @@ Full documentation is in the `docs/` folder:
 | OpenDocument Text | `.odt` |
 | Plain Text | `.txt` |
 | Markdown | `.md` |
+| Statute and regulation XML | `usc_title_*.xml`, `cfr_title_*_part_*.xml` |
 
 ---
 
@@ -293,6 +317,8 @@ Full documentation is in the `docs/` folder:
 - **No cloud accounts required.** The only optional external service is the CourtListener API, which is a public legal database — no client document content is sent to it.
 - **No telemetry.** The application does not call home or collect usage data.
 - Documents, embeddings, settings, and knowledge bases are stored in the `data/` directory within the application folder.
+- LexGraph contacts `uscode.house.gov` and `ecfr.gov` only when you load sources.
+- To back up, copy `data/lancedb/` (document index) and `data/ladybug_graph/` (legal graph).
 
 ---
 

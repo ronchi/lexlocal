@@ -25,8 +25,11 @@ from config import (
     LANCEDB_DIR, DEFAULT_OLLAMA_BASE, DEFAULT_EMBED_MODEL,
     CHUNK_SIZE, CHUNK_OVERLAP, DATA_DIR, kb_table_name, mark_kb_indexed,
 )
+from graph.citations import extract_citations, known_cfr_parts, provision_id
+from rag.statutes import is_statute_file, load_statute_sections
 
-SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".xlsx", ".odt", ".txt", ".md"}
+# .xml covers only statute source files (see rag/statutes.py)
+SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".xlsx", ".odt", ".txt", ".md", ".xml"}
 
 # nomic-embed-text supports up to 8 192 tokens; at ~4 chars/token that is
 # ~32 000 chars.  We stay well inside that with a conservative 6 000-char
@@ -394,16 +397,19 @@ def _load_docx(path: Path) -> str:
 
 # Metadata keys added to Markdown chunks
 MD_METADATA_KEYS = ("section_heading", "internal_links", "external_links")
+# provision_id: the section a statute chunk is the text of.  provision_ids: the
+# provisions any other chunk cites, separated by "; ".
+PROVISION_METADATA_KEYS = ("provision_id", "provision_ids")
+CHUNK_METADATA_KEYS = MD_METADATA_KEYS + PROVISION_METADATA_KEYS
 
-_HTML_TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>|<!--.*?-->", re.DOTALL)
 _WIKILINK_RE = re.compile(r"\[\[([^\[\]\n|]+)(?:\|[^\[\]\n]*)?\]\]")
 
 
 def _load_markdown_sections(path: Path) -> list[tuple[str, str]]:
     """
     Split a Markdown file at its headings.  Returns [(section_heading, text)].
-    HTML tags inside fenced code blocks are removed.  A heading with no body of
-    its own is kept with the section that follows it.
+    Fenced code blocks are removed.  A heading with no body of its own is kept
+    with the section that follows it.
     """
     from markdown_it import MarkdownIt
 
@@ -411,11 +417,12 @@ def _load_markdown_sections(path: Path) -> list[tuple[str, str]]:
     lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     tokens = MarkdownIt("commonmark").parse("\n".join(lines))
 
+    # Blank the lines rather than delete them so heading positions still match
     for tok in tokens:
         if tok.type == "fence" and tok.map:
             start, end = tok.map
-            for i in range(start + 1, min(end, len(lines))):
-                lines[i] = _HTML_TAG_RE.sub("", lines[i])
+            for i in range(start, min(end, len(lines))):
+                lines[i] = ""
 
     headings = [
         (tok.map[0], tok.map[1], tokens[i + 1].content.strip())
@@ -496,6 +503,8 @@ def _load_office_doc(path: Path) -> str:
         return "\n\n".join(text for _, text in _load_markdown_sections(path))
     if suffix == ".txt":
         return path.read_text(errors="replace")
+    if suffix == ".xml" and is_statute_file(path):
+        return "\n\n".join(text for _, text in load_statute_sections(path))
     return ""
 
 
@@ -596,42 +605,57 @@ def _delete_nodes_for_files(
         return 0
 
 
-def _apply_markdown_metadata(db, table_name: str, nodes: list, log) -> None:
+def _apply_chunk_metadata(db, table_name: str, nodes: list, log) -> None:
     """
-    Give every chunk the same Markdown metadata fields.
+    Give every chunk the same Markdown and provision metadata fields.
 
     LanceDB fixes the metadata schema when a table is created.  New tables get
-    the three fields on every row (empty for non-Markdown files).  Tables built
-    by earlier versions lack them, and appending extra fields would fail, so
-    they are left off until the KB is fully re-indexed.
+    all the fields on every row (empty where they do not apply).  Tables built
+    by earlier versions lack some, and appending extra fields would fail, so
+    those are left off until the KB is fully re-indexed.
     """
-    supported = True
+    fields = None
     if table_name in db.table_names():
         schema = db.open_table(table_name).schema
         fields = {f.name for f in schema.field("metadata").type}
-        supported = set(MD_METADATA_KEYS) <= fields
+    markdown_ok = fields is None or set(MD_METADATA_KEYS) <= fields
+    provisions_ok = fields is None or set(PROVISION_METADATA_KEYS) <= fields
+    known = known_cfr_parts() if provisions_ok else {}
 
     skipped_markdown = False
     for node in nodes:
         is_markdown = node.metadata.get("filename", "").lower().endswith(".md")
-        if not supported:
+        text = node.get_content(metadata_mode="none")
+        if markdown_ok:
+            internal, external = _markdown_links(text) if is_markdown else ([], [])
+            node.metadata.setdefault("section_heading", "")
+            node.metadata["internal_links"] = "; ".join(internal)
+            node.metadata["external_links"] = "; ".join(external)
+        else:
             skipped_markdown = skipped_markdown or is_markdown
             for key in MD_METADATA_KEYS:
                 node.metadata.pop(key, None)
-            continue
-        internal, external = (
-            _markdown_links(node.get_content(metadata_mode="none"))
-            if is_markdown else ([], [])
-        )
-        node.metadata.setdefault("section_heading", "")
-        node.metadata["internal_links"] = "; ".join(internal)
-        node.metadata["external_links"] = "; ".join(external)
-        node.excluded_embed_metadata_keys = list(MD_METADATA_KEYS)
-        node.excluded_llm_metadata_keys = list(MD_METADATA_KEYS)
+        if provisions_ok:
+            own = node.metadata.setdefault("provision_id", "")
+            # A statute chunk counts only as its own provision, not as those it cites
+            cited = [] if own else [
+                provision_id(*c) for c in
+                extract_citations(text, known_parts=known, whole_parts=False)
+            ]
+            node.metadata["provision_ids"] = "; ".join(dict.fromkeys(cited))
+        else:
+            for key in PROVISION_METADATA_KEYS:
+                node.metadata.pop(key, None)
+        node.excluded_embed_metadata_keys = list(CHUNK_METADATA_KEYS)
+        node.excluded_llm_metadata_keys = list(CHUNK_METADATA_KEYS)
 
     if skipped_markdown:
         log("   ⚠ This KB was indexed by an earlier version: Markdown heading/link "
             "metadata is not stored until you run a full re-index.")
+    if not provisions_ok:
+        log("   ⚠ This KB was indexed by an earlier version: its chunks are not "
+            "tagged with provision ids, so a research scope will not match them "
+            "until you run a full re-index.")
 
 
 # ── Main entry point ──────────────────────────────────────────────────────────
@@ -693,6 +717,7 @@ def ingest_folder(
     supported_files = sorted(
         f for f in folder_path.rglob("*")
         if f.is_file() and f.suffix.lower() in SUPPORTED_EXTENSIONS
+        and (f.suffix.lower() != ".xml" or is_statute_file(f))
     )
     all_files = [f for f in supported_files if f.suffix.lower() in selected]
     if selected != SUPPORTED_EXTENSIONS:
@@ -847,7 +872,11 @@ def ingest_folder(
         try:
             suffix = file_path.suffix.lower()
             sections: list[tuple[str, str]] | None = None
-            if suffix == ".pdf":
+            statutes: list[tuple[str, str]] | None = None
+            if suffix == ".xml":
+                statutes = load_statute_sections(file_path)
+                text = "\n\n".join(t for _, t in statutes)
+            elif suffix == ".pdf":
                 text = _load_pdf(file_path, log)
             elif suffix == ".md":
                 sections = _load_markdown_sections(file_path)
@@ -871,16 +900,20 @@ def ingest_folder(
                 "file_hash": file_hashes[rel],
             }
             # Markdown becomes one Document per section so each chunk can carry
-            # its heading; every other type is a single Document.
-            for heading, part in (sections if sections is not None else [(None, text)]):
-                meta = dict(base_meta)
-                if heading is not None:
-                    meta["section_heading"] = heading
+            # its heading, and a statute file one per provision so each chunk can
+            # carry its id; every other type is a single Document.
+            if statutes is not None:
+                pieces = [({"provision_id": pid}, t) for pid, t in statutes]
+            elif sections is not None:
+                pieces = [({"section_heading": h}, t) for h, t in sections]
+            else:
+                pieces = [({}, text)]
+            for extra, part in pieces:
                 documents.append(Document(
                     text=part,
-                    metadata=meta,
-                    excluded_embed_metadata_keys=list(MD_METADATA_KEYS),
-                    excluded_llm_metadata_keys=list(MD_METADATA_KEYS),
+                    metadata={**base_meta, **extra},
+                    excluded_embed_metadata_keys=list(CHUNK_METADATA_KEYS),
+                    excluded_llm_metadata_keys=list(CHUNK_METADATA_KEYS),
                 ))
             extracted_files += 1
         except Exception as exc:
@@ -899,7 +932,7 @@ def ingest_folder(
     # ── Phase 2: Chunk ─────────────────────────────────────────────────────────
     log(f"\n── Phase 2: Chunking {extracted_files} document(s)…")
     nodes = splitter.get_nodes_from_documents(documents, show_progress=False)
-    _apply_markdown_metadata(db, table_name, nodes, log)
+    _apply_chunk_metadata(db, table_name, nodes, log)
     total_chunks = len(nodes)
     log(f"   {total_chunks} chunks created (chunk_size={CHUNK_SIZE}, overlap={CHUNK_OVERLAP})")
 

@@ -175,8 +175,11 @@ def list_plans(plans_dir: Path = PLANS_DIR) -> list[tuple[str, str]]:
     entries = []
     for path in sorted(plans_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
         try:
-            root = str(load_plan(path.name, plans_dir).get("root", ""))
-        except (OSError, json.JSONDecodeError, AttributeError):
+            plan = load_plan(path.name, plans_dir)
+            if "tasks" not in plan:  # a research-scope file
+                continue
+            root = str(plan.get("root", ""))
+        except (OSError, TypeError, json.JSONDecodeError, AttributeError):
             continue
         entries.append((f"{path.stem} — {root[:60]}", path.name))
     return entries

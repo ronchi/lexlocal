@@ -1,4 +1,9 @@
-"""Download United States Code titles (USLM XML) into the legal graph."""
+"""
+Download United States Code titles (USLM XML) and populate Provision nodes and
+CITES edges.  The graph receives identifiers only.  The XML file is also saved in
+data/legal_sources/ so that it can be added to a knowledge base, which is where
+the assistant gets the text.
+"""
 
 import io
 import re
@@ -13,7 +18,8 @@ from bs4 import BeautifulSoup
 from lxml import etree
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from graph.citations import normalise
+from config import LEGAL_SOURCES_DIR
+from graph.citations import normalise, provision_id
 from graph.store import record_source, store_provisions
 
 USC_BASE = "https://uscode.house.gov/"
@@ -141,13 +147,19 @@ def parse_uslm(xml_bytes: bytes, title_num: int) -> list[dict]:
             for ref in child.iter(f"{_NS}ref"):
                 m = re.match(r"(/us/usc/t\w+/s[^/]+)", normalise(ref.get("href", "")))
                 if m:
-                    refs.append(m.group(1))
+                    target = re.match(r"/us/usc/t(\w+)/s(.+)", m.group(1))
+                    refs.append(provision_id("usc", *target.groups()))
 
         number = identifier[len(prefix):]
         body = "\n".join(p for p in body_parts if p)
-        refs += [prefix + n for n in same_title_references(normalise(body))]
+        refs += [
+            provision_id("usc", title_num, n)
+            for n in same_title_references(normalise(body))
+        ]
         provisions.append({
-            "id": identifier,
+            "id": provision_id("usc", title_num, number),
+            "title_num": int(re.sub(r"\D", "", str(title_num))),
+            "section": number,
             "title": title or f"Section {number}",
             "body": body,
             "source": "USC",
@@ -198,7 +210,11 @@ def download_usc_title(
         return 0
 
     log(f"   Loading {len(provisions):,} section(s) into the graph…")
-    count = store_provisions(provisions, f"/us/usc/t{title_num}/", db_path, log)
+    source_file = LEGAL_SOURCES_DIR / f"usc_title_{title_num}.xml"
+    source_file.parent.mkdir(parents=True, exist_ok=True)
+    source_file.write_bytes(xml_bytes)
+    count = store_provisions(provisions, f"USC-{title_num}-", db_path, log)
     record_source(f"USC-{title_num}", {"type": "usc", "title": title_num, "count": count})
-    log(f"   ✓ Title {title_num}: {count:,} provision(s) indexed.")
+    log(f"   Saved the statute text to {source_file}")
+    log(f"   ✓ USC Title {title_num}: {count:,} provisions indexed")
     return count

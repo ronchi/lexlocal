@@ -1,13 +1,20 @@
-"""Writing and deleting provisions in the graph (shared by both ingesters)."""
+"""
+Writing and deleting provisions in the graph.  Used by LexGraph only.
+
+The provision dicts handed in by the parsers include each section's text, which
+is read here to find definitions and citations and is then discarded: only
+identifiers and relationships are stored.
+"""
 
 import re
 from datetime import datetime
 
-from graph.citations import extract_citations, provision_id
-from graph.schema import connect, rows, write_lock
+from graph.citations import cite_for, extract_citations, provision_id
+from graph.schema import connect, rows
 
 _BATCH = 500
-_MAX_DEFINITION_CHARS = 2_000
+_COLUMNS = ("id", "cite", "title", "source", "type", "title_num", "part_num",
+            "section", "url", "refs")
 
 # “term” means …   (quoted terms, as used in the U.S. Code and some CFR parts)
 _QUOTED_DEF_RE = re.compile(
@@ -20,53 +27,60 @@ def _chunks(items: list, size: int = _BATCH):
         yield items[start:start + size]
 
 
-def quoted_definitions(body: str) -> list[tuple[str, str]]:
-    """Extract (term, defining text) pairs from lines using quoted terms."""
-    found: list[tuple[str, str]] = []
-    for line in body.split("\n"):
-        matches = list(_QUOTED_DEF_RE.finditer(line))
-        for i, m in enumerate(matches):
-            end = matches[i + 1].start() if i + 1 < len(matches) else len(line)
-            found.append((m.group(1).strip(" ,"), line[m.start():end].strip()))
-    return found
+def _rollback(conn) -> None:
+    """Roll back, keeping the original error if the engine already did so."""
+    try:
+        conn.execute("ROLLBACK")
+    except RuntimeError:
+        pass
 
 
-def store_provisions(
-    provisions: list[dict],
-    scope_prefix: str,
-    db_path: str,
-    log,
-    default_cfr_title: int | None = None,
-) -> int:
+def quoted_terms(body: str) -> list[str]:
+    """Terms defined with quotation marks."""
+    return [m.group(1).strip(" ,") for m in _QUOTED_DEF_RE.finditer(body)]
+
+
+def _node_row(p: dict) -> dict:
+    default_title = p["title_num"] if p["source"] == "CFR" else None
+    targets = list(p.get("refs", []))
+    targets += [
+        provision_id(*c) for c in extract_citations(
+            p.get("body", ""), default_cfr_title=default_title,
+            part_references=default_title is not None,
+        )
+    ]
+    row = {k: p.get(k) for k in _COLUMNS}
+    row["cite"] = cite_for(p["id"])
+    row["refs"] = sorted({t for t in targets if t != p["id"]})
+    return row
+
+
+def store_provisions(provisions: list[dict], scope_prefix: str, db_dir: str, log) -> int:
     """
-    Insert or update *provisions* and rebuild their definitions and outgoing
-    edges.  Every provision id must start with *scope_prefix*; older provisions
-    in that scope that are no longer present are removed.
+    Insert or update *provisions* and rebuild their definitions and links.  Every
+    provision id must start with *scope_prefix*; older provisions in that scope
+    that are no longer present are removed.
 
-    Each provision dict has: id, title, body, source, url, type, and optionally
-    refs (extra provision ids), definitions [(term, text)] and standards [name].
+    Each provision dict has: id, title, source, type, title_num, section, url,
+    body, and optionally part_num, refs (extra provision ids), definitions
+    [(term, text)] and standards [name].
     """
     by_id: dict[str, dict] = {}
     for p in provisions:
-        if p["id"] in by_id:  # the same number printed twice: keep both texts
+        if p["id"] in by_id:  # the same number printed twice: scan both texts
             by_id[p["id"]]["body"] += "\n\n" + p["body"]
         else:
             by_id[p["id"]] = dict(p)
-    ids = list(by_id)
-    node_rows = [
-        {k: p[k] for k in ("id", "title", "body", "source", "url", "type")}
-        for p in by_id.values()
-    ]
+    node_rows = [_node_row(p) for p in by_id.values()]
 
-    with write_lock, connect(db_path) as conn:
+    with connect(db_dir, read_only=False) as conn:
         conn.execute("BEGIN TRANSACTION")
         try:
             old = [r[0] for r in rows(
                 conn, "MATCH (p:Provision) WHERE p.id STARTS WITH $s RETURN p.id",
                 {"s": scope_prefix},
             )]
-            stale = [i for i in old if i not in by_id]
-            for batch in _chunks(stale):
+            for batch in _chunks([i for i in old if i not in by_id]):
                 conn.execute(
                     "MATCH (p:Provision) WHERE p.id IN $ids DETACH DELETE p",
                     {"ids": batch},
@@ -82,54 +96,43 @@ def store_provisions(
                     {"s": scope_prefix},
                 )
 
+            # part_num is empty for every U.S.C. section, and a column of empty
+            # values has no type of its own
+            setters = ", ".join(
+                f"p.{c} = CAST(r.{c} AS INT64)" if c == "part_num" else f"p.{c} = r.{c}"
+                for c in _COLUMNS[1:]
+            )
             for batch in _chunks(node_rows):
                 conn.execute(
-                    "UNWIND $rows AS r MERGE (p:Provision {id: r.id}) "
-                    "SET p.title = r.title, p.body = r.body, p.source = r.source, "
-                    "p.url = r.url, p.type = r.type",
+                    f"UNWIND $rows AS r MERGE (p:Provision {{id: r.id}}) SET {setters}",
                     {"rows": batch},
                 )
-            log(f"   Stored {len(node_rows):,} provision(s).")
+            log(f"   Stored {len(node_rows):,} provision identifier(s).")
 
             _store_definitions(conn, by_id, log)
             _store_standards(conn, by_id, log)
 
-            # Outgoing citations from the new provisions
-            cites: set[tuple[str, str]] = set()
-            for p in by_id.values():
-                targets = list(p.get("refs", []))
-                targets += [
-                    provision_id(*c) for c in extract_citations(
-                        p["body"], default_cfr_title=default_cfr_title,
-                        part_references=default_cfr_title is not None,
-                    )
-                ]
-                cites.update((p["id"], t) for t in targets if t != p["id"])
-
-            # Citations *into* the new provisions from ones loaded earlier.
-            # Such a citation must mention the new part (CFR) or title (USC)
-            # number, which narrows the text that has to be scanned.
-            number = re.findall(r"\d+", scope_prefix)[-1]
-            others = rows(
-                conn,
-                "MATCH (p:Provision) WHERE NOT p.id STARTS WITH $s "
-                "AND p.body CONTAINS $n RETURN p.id, p.body",
-                {"s": scope_prefix, "n": number},
-            )
-            for other_id, body in others:
-                own = re.match(r"cfr-(\d+)-", other_id)
-                title = int(own.group(1)) if own else None
-                for c in extract_citations(
-                    body or "", default_cfr_title=title,
-                    part_references=title is not None,
-                ):
-                    target = provision_id(*c)
-                    if target in by_id:
-                        cites.add((other_id, target))
-
-            # MATCH keeps only edges whose two ends both exist
-            edge_rows = [{"s": s, "d": d} for s, d in sorted(cites)]
+            # Citations from the new provisions, then into them from ones loaded
+            # earlier.  MATCH keeps only links whose two ends both exist.
+            edge_rows = [{"s": r["id"], "d": t} for r in node_rows for t in r["refs"]]
             for batch in _chunks(edge_rows):
+                conn.execute(
+                    "UNWIND $rows AS r "
+                    "MATCH (a:Provision {id: r.s}), (b:Provision {id: r.d}) "
+                    "MERGE (a)-[:CITES]->(b)",
+                    {"rows": batch},
+                )
+            incoming = [
+                {"s": source, "d": target}
+                for source, refs in rows(
+                    conn,
+                    "MATCH (p:Provision) WHERE NOT p.id STARTS WITH $s "
+                    "RETURN p.id, p.refs",
+                    {"s": scope_prefix},
+                )
+                for target in (refs or []) if target in by_id
+            ]
+            for batch in _chunks(incoming):
                 conn.execute(
                     "UNWIND $rows AS r "
                     "MATCH (a:Provision {id: r.s}), (b:Provision {id: r.d}) "
@@ -139,7 +142,7 @@ def store_provisions(
             _delete_orphans(conn)
             conn.execute("COMMIT")
         except Exception:
-            conn.execute("ROLLBACK")
+            _rollback(conn)
             raise
         count = rows(
             conn,
@@ -153,22 +156,20 @@ def store_provisions(
 def _store_definitions(conn, by_id: dict, log) -> None:
     definitions: dict[str, dict] = {}
     for p in by_id.values():
-        pairs = list(p.get("definitions", [])) + quoted_definitions(p["body"])
-        for term, text in pairs:
+        terms = [t for t, _ in p.get("definitions", [])] + quoted_terms(p["body"])
+        for term in terms:
             term = term.strip(" .,:;—-")
             if not term:
                 continue
             slug = re.sub(r"[^a-z0-9]+", "-", term.lower()).strip("-")
             def_id = f"{p['id']}#{slug}"
             definitions.setdefault(def_id, {
-                "id": def_id, "term": term,
-                "definition": text[:_MAX_DEFINITION_CHARS],
-                "source": p["source"], "prov": p["id"],
+                "id": def_id, "term": term, "source": p["source"], "prov": p["id"],
             })
     for batch in _chunks(list(definitions.values())):
         conn.execute(
             "UNWIND $rows AS r MERGE (d:Definition {id: r.id}) "
-            "SET d.term = r.term, d.definition = r.definition, d.source = r.source",
+            "SET d.term = r.term, d.source = r.source",
             {"rows": batch},
         )
         conn.execute(
@@ -177,13 +178,13 @@ def _store_definitions(conn, by_id: dict, log) -> None:
             "MERGE (p)-[:DEFINES]->(d)",
             {"rows": [{"prov": r["prov"], "id": r["id"]} for r in batch]},
         )
-    log(f"   Extracted {len(definitions):,} definition(s).")
+    log(f"   Recorded {len(definitions):,} defined term(s).")
 
 
 def _store_standards(conn, by_id: dict, log) -> None:
     """Create a node per incorporated industry standard and link to it."""
     links = [
-        {"prov": p["id"], "id": "std-" + name.replace(" ", "-"), "name": name}
+        {"prov": p["id"], "id": "STD-" + name.replace(" ", "-"), "name": name}
         for p in by_id.values() for name in p.get("standards", [])
     ]
     if not links:
@@ -192,9 +193,8 @@ def _store_standards(conn, by_id: dict, log) -> None:
     for batch in _chunks(list(nodes.values())):
         conn.execute(
             "UNWIND $rows AS r MERGE (p:Provision {id: r.id}) "
-            "SET p.title = r.name, "
-            "p.body = 'Industry standard incorporated by reference: ' + r.name, "
-            "p.source = 'Incorporated standard', p.url = '', p.type = 'document'",
+            "SET p.cite = r.name, p.title = 'Incorporated by reference', "
+            "p.source = 'STD', p.type = 'standard', p.url = ''",
             {"rows": batch},
         )
     for batch in _chunks(links):
@@ -208,48 +208,60 @@ def _store_standards(conn, by_id: dict, log) -> None:
 
 
 def _delete_orphans(conn) -> None:
-    """Remove standards and user documents that no longer have any link."""
+    """Remove standards that nothing incorporates any more."""
     conn.execute(
-        "MATCH (s:Provision) WHERE s.type = 'document' "
+        "MATCH (s:Provision) WHERE s.type = 'standard' "
         "AND NOT EXISTS { MATCH (s)<-[:INCORPORATES]-() } DETACH DELETE s"
     )
-    conn.execute(
-        "MATCH (d:Document) WHERE NOT EXISTS { MATCH (d)-[:DOCUMENT_CITES]->() } "
-        "DETACH DELETE d"
-    )
+
+
+def set_aside_old_registry(db_dir: str) -> str:
+    """
+    Earlier versions listed sources held in data/kuzu_graph in the same registry
+    file.  If the new graph does not exist yet, rename that list so it is not
+    mistaken for what the new graph holds.  Returns the new name, or "".
+    """
+    from config import GRAPH_REGISTRY_FILE
+    from graph.schema import graph_exists
+    if graph_exists(db_dir) or not GRAPH_REGISTRY_FILE.exists():
+        return ""
+    target = GRAPH_REGISTRY_FILE.with_name("graph_registry.old.json")
+    if target.exists():
+        return ""
+    GRAPH_REGISTRY_FILE.rename(target)
+    return target.name
 
 
 def record_source(key: str, entry: dict) -> None:
-    """Add an ingested corpus to the graph registry."""
-    from config import load_graph_registry, save_graph_registry
-    with write_lock:
-        registry = load_graph_registry()
-        registry[key] = {
-            **entry, "ingested_at": datetime.now().isoformat(timespec="seconds"),
-        }
-        save_graph_registry(registry)
-
-
-def delete_source(key: str, db_path: str) -> int:
-    """
-    Remove one ingested corpus ("USC-26" or "CFR-49-192") from the graph and
-    the registry.  Returns the number of provisions deleted.
-    """
+    """Add a loaded corpus to the graph registry."""
     from config import load_graph_registry, save_graph_registry
     registry = load_graph_registry()
-    entry = registry.get(key)
-    if not entry:
-        raise KeyError(f"Source '{key}' not found in the graph registry.")
-    if entry["type"] == "usc":
-        prefix = f"/us/usc/t{entry['title']}/"
-    else:
-        prefix = f"cfr-{entry['title']}-{entry['part']}-"
+    registry[key] = {**entry, "ingested_at": datetime.now().isoformat(timespec="seconds")}
+    save_graph_registry(registry)
 
-    with write_lock, connect(db_path) as conn:
+
+def delete_source(key: str, db_dir: str) -> int:
+    """
+    Remove loaded provisions by source id: "USC-26", "CFR-49" (every loaded part
+    of the title) or "CFR-49-192".  Returns the number of provisions deleted.
+    """
+    from config import load_graph_registry, save_graph_registry
+    key = (key or "").strip().upper()
+    if not re.fullmatch(r"USC-\d+A?|CFR-\d+(-\d+)?", key):
+        raise KeyError(f"'{key}' is not a source id such as USC-26, CFR-49 or CFR-49-192.")
+    if key.startswith("USC-") and key.endswith("A"):
+        key = key[:-1] + "a"  # appendix titles are written "5a"
+    prefix = key + "-"
+    registry = load_graph_registry()
+    matching = [k for k in registry if k == key or k.startswith(prefix)]
+
+    with connect(db_dir, read_only=False) as conn:
         count = rows(
             conn, "MATCH (p:Provision) WHERE p.id STARTS WITH $s RETURN count(*)",
             {"s": prefix},
         )[0][0]
+        if not count and not matching:
+            raise KeyError(f"Nothing loaded under '{key}'.")
         conn.execute("BEGIN TRANSACTION")
         try:
             conn.execute(
@@ -263,9 +275,9 @@ def delete_source(key: str, db_path: str) -> int:
             _delete_orphans(conn)
             conn.execute("COMMIT")
         except Exception:
-            conn.execute("ROLLBACK")
+            _rollback(conn)
             raise
-        registry = load_graph_registry()
-        registry.pop(key, None)
-        save_graph_registry(registry)
+    for k in matching:
+        registry.pop(k, None)
+    save_graph_registry(registry)
     return count

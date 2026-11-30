@@ -1,5 +1,7 @@
 """Retrieval: query one or more LanceDB knowledge bases via LlamaIndex."""
 
+import json
+import logging
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -14,13 +16,22 @@ from llama_index.core.storage.storage_context import StorageContext
 from llama_index.embeddings.ollama import OllamaEmbedding
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from config import LANCEDB_DIR, DEFAULT_OLLAMA_BASE, DEFAULT_EMBED_MODEL, kb_table_name
+from config import (
+    LADYBUG_DIR, LANCEDB_DIR, DEFAULT_OLLAMA_BASE, DEFAULT_EMBED_MODEL, kb_table_name,
+)
+from graph.citations import cite_for
+from graph.query import scope_to_lancedb_filter
 
 TOP_K = 6
-MAX_CONTEXT_CHARS = 12_000
-# Share of the context reserved for graph provisions when both sources compete
-_GRAPH_SHARE = 0.5
-_MAX_PROVISION_CHARS = 3_000
+# Chunks per KB examined by a research scope: a first pass, then a much deeper
+# one before concluding that too little falls inside the scope
+_SCOPE_POOLS = (60, 5_000)
+# Longest provision text returned by a lookup by id
+_MAX_LOOKUP_CHARS = 12_000
+SCOPE_FALLBACK_WARNING = (
+    "Scope filter too narrow — falling back to unfiltered retrieval"
+)
+logger = logging.getLogger("lexlocal.retrieval")
 
 
 def _get_index(kb_name: str, embed_model: str, ollama_base: str) -> VectorStoreIndex:
@@ -38,30 +49,19 @@ def _get_index(kb_name: str, embed_model: str, ollama_base: str) -> VectorStoreI
     )
 
 
-def retrieve(
-    query: str,
-    kb_names: Sequence[str],
-    embed_model: str = DEFAULT_EMBED_MODEL,
-    ollama_base: str = DEFAULT_OLLAMA_BASE,
-    top_k: int = TOP_K,
-) -> str:
-    """
-    Retrieve the most relevant chunks from all selected knowledge bases.
-    Returns a single formatted context string suitable for passing to an LLM.
-    """
-    if not kb_names:
-        return "No knowledge bases selected."
-
+def _available_tables(kb_names: Sequence[str]) -> list[str]:
     db = lancedb.connect(LANCEDB_DIR)
     existing_tables = set(db.table_names())
-    available = [
-        kb for kb in kb_names if kb_table_name(kb) in existing_tables
-    ]
-    if not available:
-        return "None of the selected knowledge bases have been indexed yet."
+    return [kb for kb in kb_names if kb_table_name(kb) in existing_tables]
 
+
+def _search(
+    query: str, kb_names: Sequence[str], embed_model: str, ollama_base: str,
+    top_k: int,
+) -> list:
+    """Scored chunks from every knowledge base, best first."""
     all_nodes = []
-    for kb_name in available:
+    for kb_name in kb_names:
         try:
             index = _get_index(kb_name, embed_model, ollama_base)
             retriever = VectorIndexRetriever(index=index, similarity_top_k=top_k)
@@ -74,7 +74,7 @@ def retrieve(
                 type("FakeNode", (), {
                     "node": type("N", (), {
                         "text": f"[Error retrieving from '{kb_name}': {exc}]",
-                        "metadata": {"kb_name": kb_name},
+                        "metadata": {"kb_name": kb_name, "error": True},
                     })(),
                     "score": 0.0,
                 })()
@@ -82,88 +82,178 @@ def retrieve(
 
     # Sort all nodes by score descending, keep best top_k * len(kbs) overall
     all_nodes.sort(key=lambda n: n.score or 0.0, reverse=True)
+    return all_nodes
 
+
+def _format(nodes: list) -> str:
     sections = []
-    for i, node in enumerate(all_nodes, 1):
+    for i, node in enumerate(nodes, 1):
         kb = node.node.metadata.get("kb_name", "unknown")
         source = node.node.metadata.get("filename", "unknown")
         score = node.score or 0.0
         text = node.node.text.strip()
+        pid = node.node.metadata.get("provision_id")
+        provision = f" | provision: {cite_for(pid)}" if pid else ""
         sections.append(
-            f"--- [Source {i}: {source} | KB: {kb} | relevance: {score:.3f}] ---\n{text}"
+            f"--- [Source {i}: {source} | KB: {kb}{provision} | "
+            f"relevance: {score:.3f}] ---\n{text}"
         )
 
     return "\n\n".join(sections) if sections else "No relevant content found."
 
 
-def retrieve_with_graph(
+def _unavailable(kb_names: Sequence[str]) -> str:
+    if not kb_names:
+        return "No knowledge bases selected."
+    return "None of the selected knowledge bases have been indexed yet."
+
+
+def retrieve(
     query: str,
     kb_names: Sequence[str],
     embed_model: str = DEFAULT_EMBED_MODEL,
     ollama_base: str = DEFAULT_OLLAMA_BASE,
-    graph_hops: int = 2,
     top_k: int = TOP_K,
 ) -> str:
     """
-    Vector retrieval enriched from the legal graph.
-
-    Provisions cited in the query or in any retrieved chunk are looked up in the
-    graph and appended after the vector chunks, one entry per provision.
-    graph_hops=0 disables the graph; above 1, more distantly related provisions
-    are also listed.  The result is at most MAX_CONTEXT_CHARS long.
+    Retrieve the most relevant chunks from all selected knowledge bases.
+    Returns a single formatted context string suitable for passing to an LLM.
     """
-    from config import KUZU_DIR
-    from graph.citations import extract_citations, provision_id
-    from graph.doc_citations import known_cfr_parts
-    from graph.query import get_provision_text, traverse_from_provision
+    available = _available_tables(kb_names) if kb_names else []
+    if not available:
+        return _unavailable(kb_names)
+    return _format(_search(query, available, embed_model, ollama_base, top_k))
 
-    vector_text = retrieve(query, kb_names, embed_model, ollama_base, top_k)
-    if graph_hops < 1:
-        return vector_text[:MAX_CONTEXT_CHARS]
 
-    sections: list[str] = []
+def _chunk_position(row: dict) -> tuple:
+    """Where a stored chunk falls in its section, for reading order."""
     try:
-        known = known_cfr_parts()
-        # The query's own citations come first, then each chunk's in rank order
-        chunks = [query, *vector_text.split("--- [Source ")]
-        ids = dict.fromkeys(
-            provision_id(*citation)
-            for chunk in chunks
-            for citation in extract_citations(chunk, known_parts=known)
-        )
-        used = 0
-        budget = max(
-            int(MAX_CONTEXT_CHARS * _GRAPH_SHARE),
-            MAX_CONTEXT_CHARS - len(vector_text),
-        )
-        for pid in ids:
-            if used >= budget:
-                break
-            text = get_provision_text(pid, KUZU_DIR)
-            if not text:
-                continue
-            if len(text) > _MAX_PROVISION_CHARS:
-                text = text[:_MAX_PROVISION_CHARS] + " […]"
-            if graph_hops > 1:
-                related = [
-                    n["label"] + f" [{n['id']}]"
-                    for n in traverse_from_provision(pid, graph_hops, KUZU_DIR)["nodes"]
-                    if n["depth"] > 1 and n["kind"] == "Provision"
-                ][:10]
-                if related:
-                    text += "\nFurther related: " + "; ".join(related)
-            section = f"--- [Legal graph: {pid}] ---\n{text}"
-            sections.append(section)
-            used += len(section) + 2
-    except Exception as exc:
-        sections.append(f"[Legal graph unavailable: {exc}]")
+        node = json.loads(row["metadata"].get("_node_content") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        node = {}
+    return (row["metadata"].get("filename") or "", node.get("start_char_idx") or 0)
 
-    if not sections:
-        return vector_text[:MAX_CONTEXT_CHARS]
-    graph_text = "\n\n".join(sections)
-    graph_text = graph_text[:max(
-        int(MAX_CONTEXT_CHARS * _GRAPH_SHARE),
-        MAX_CONTEXT_CHARS - len(vector_text) - 2,
-    )]
-    vector_room = MAX_CONTEXT_CHARS - len(graph_text) - 2
-    return f"{vector_text[:vector_room]}\n\n{graph_text}"
+
+def fetch_provisions(
+    provision_ids: Sequence[str],
+    kb_names: Sequence[str],
+    max_chars: int = _MAX_LOOKUP_CHARS,
+) -> tuple[str, list[str]]:
+    """
+    The text of specific provisions, looked up by the id each statute chunk is
+    tagged with.  Similarity search alone often misses a section asked for by
+    its number.  Returns (formatted text, ids found); ("", []) when the
+    knowledge bases hold none of them.
+    """
+    available = _available_tables(kb_names) if kb_names else []
+    if not provision_ids or not available:
+        return "", []
+    db = lancedb.connect(LANCEDB_DIR)
+    sections: list[str] = []
+    found: list[str] = []
+    used = 0
+    for pid in dict.fromkeys(provision_ids):
+        quoted = pid.replace("'", "''")
+        for kb_name in available:
+            table = db.open_table(kb_table_name(kb_name))
+            fields = {f.name for f in table.schema.field("metadata").type}
+            if "provision_id" not in fields:
+                continue
+            chunks = (
+                table.search().where(f"metadata.provision_id = '{quoted}'")
+                .limit(200).to_list()
+            )
+            if not chunks:
+                continue
+            for chunk in sorted(chunks, key=_chunk_position):
+                section = (
+                    f"--- [Provision text: {cite_for(pid)} | KB: {kb_name}] ---\n"
+                    f"{chunk['text'].strip()}"
+                )
+                if used + len(section) > max_chars:
+                    sections.append(f"[{cite_for(pid)}: further text omitted for length]")
+                    return "\n\n".join(sections), list(dict.fromkeys([*found, pid]))
+                sections.append(section)
+                used += len(section)
+                found.append(pid)
+            break  # one knowledge base's copy of a section is enough
+    return "\n\n".join(sections), list(dict.fromkeys(found))
+
+
+def _chunk_provisions(metadata: dict) -> list[str]:
+    """The provisions a chunk is the text of, or else cites."""
+    if metadata.get("provision_id"):
+        return [metadata["provision_id"]]
+    cited = metadata.get("provision_ids") or []
+    if isinstance(cited, str):
+        cited = cited.split(";")
+    return [c.strip() for c in cited if c.strip()]
+
+
+def retrieve_with_scope(
+    query: str,
+    kb_names: Sequence[str],
+    embed_model: str = DEFAULT_EMBED_MODEL,
+    ollama_base: str = DEFAULT_OLLAMA_BASE,
+    scope_ids: Sequence[str] | None = None,
+    scope_hops: int = 1,
+    top_k: int = TOP_K,
+) -> tuple[str, set[str], str]:
+    """
+    Vector retrieval limited to an attorney's research scope.
+
+    Without a scope this returns what retrieve() would.  With one, only chunks
+    that are the text of, or cite, a provision in the scope (expanded by
+    *scope_hops* links) are kept.  If fewer than top_k / 2 survive, the search is
+    repeated without the filter (any in-scope chunks stay at the top) and a
+    warning is returned.
+
+    Returns (context, provision ids used, warning or "").
+    """
+    available = _available_tables(kb_names) if kb_names else []
+    if not available:
+        return _unavailable(kb_names), set(), ""
+
+    warning = ""
+    nodes = None
+    allowed: set[str] = set()
+    if scope_ids:
+        try:
+            allowed = set(scope_to_lancedb_filter(list(scope_ids), scope_hops, LADYBUG_DIR))
+        except Exception as exc:
+            logger.warning("Could not expand the research scope: %s", exc)
+            allowed = set(scope_ids)
+        for pool in _SCOPE_POOLS:
+            candidates = _search(query, available, embed_model, ollama_base, pool)
+            kept = [
+                n for n in candidates
+                if allowed.intersection(_chunk_provisions(n.node.metadata))
+            ]
+            if len(kept) >= top_k / 2:
+                break
+        if len(kept) >= top_k / 2:
+            nodes = kept[:top_k * len(available)]
+        else:
+            logger.warning(SCOPE_FALLBACK_WARNING)
+            warning = (
+                f"{SCOPE_FALLBACK_WARNING}. Only {len(kept)} passage(s) in the "
+                "selected knowledge bases matched the research scope, so the "
+                "answer may draw on material outside it."
+            )
+
+    if nodes is None:
+        nodes = _search(query, available, embed_model, ollama_base, top_k)
+        if scope_ids and kept:
+            # Widening the search must not lose the passages that were in scope
+            seen = {n.node.text for n in kept}
+            nodes = [*kept, *(n for n in nodes if n.node.text not in seen)]
+            nodes = nodes[:top_k * len(available)]
+
+    used: set[str] = set()
+    for node in nodes:
+        meta = node.node.metadata
+        if meta.get("provision_id"):
+            used.add(meta["provision_id"])
+        elif allowed:
+            used.update(allowed.intersection(_chunk_provisions(meta)))
+    return _format(nodes), used, warning
