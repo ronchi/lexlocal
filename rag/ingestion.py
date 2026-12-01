@@ -4,6 +4,7 @@ import json
 import re
 import statistics
 import sys
+import threading
 import hashlib
 import logging
 import time
@@ -24,8 +25,10 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from config import (
     LANCEDB_DIR, DEFAULT_OLLAMA_BASE, DEFAULT_EMBED_MODEL,
     CHUNK_SIZE, CHUNK_OVERLAP, DATA_DIR, kb_table_name, mark_kb_indexed,
+    kb_usc_title,
 )
-from graph.citations import extract_citations, known_cfr_parts, provision_id
+from graph.citations import known_cfr_parts
+from rag.citations import chunk_tags
 from rag.statutes import is_statute_file, load_statute_sections
 
 # .xml covers only statute source files (see rag/statutes.py)
@@ -398,7 +401,7 @@ def _load_docx(path: Path) -> str:
 # Metadata keys added to Markdown chunks
 MD_METADATA_KEYS = ("section_heading", "internal_links", "external_links")
 # provision_id: the section a statute chunk is the text of.  provision_ids: the
-# provisions any other chunk cites, separated by "; ".
+# provisions any other chunk cites, as a JSON list (see rag/citations.py).
 PROVISION_METADATA_KEYS = ("provision_id", "provision_ids")
 CHUNK_METADATA_KEYS = MD_METADATA_KEYS + PROVISION_METADATA_KEYS
 
@@ -605,7 +608,9 @@ def _delete_nodes_for_files(
         return 0
 
 
-def _apply_chunk_metadata(db, table_name: str, nodes: list, log) -> None:
+def _apply_chunk_metadata(
+    db, table_name: str, nodes: list, log, default_usc_title: str = "",
+) -> None:
     """
     Give every chunk the same Markdown and provision metadata fields.
 
@@ -638,11 +643,8 @@ def _apply_chunk_metadata(db, table_name: str, nodes: list, log) -> None:
         if provisions_ok:
             own = node.metadata.setdefault("provision_id", "")
             # A statute chunk counts only as its own provision, not as those it cites
-            cited = [] if own else [
-                provision_id(*c) for c in
-                extract_citations(text, known_parts=known, whole_parts=False)
-            ]
-            node.metadata["provision_ids"] = "; ".join(dict.fromkeys(cited))
+            node.metadata["provision_ids"] = (
+                "[]" if own else chunk_tags(text, known, default_usc_title))
         else:
             for key in PROVISION_METADATA_KEYS:
                 node.metadata.pop(key, None)
@@ -655,12 +657,149 @@ def _apply_chunk_metadata(db, table_name: str, nodes: list, log) -> None:
     if not provisions_ok:
         log("   ⚠ This KB was indexed by an earlier version: its chunks are not "
             "tagged with provision ids, so a research scope will not match them "
-            "until you run a full re-index.")
+            "until you use Re-index Citations on the Chat tab.")
+
+
+# ── Citation re-tagging ───────────────────────────────────────────────────────
+
+# Held while a knowledge base's table is being written, so that re-tagging never
+# overwrites chunks that an ingestion (manual or scheduled) is adding
+_table_locks: dict[str, threading.Lock] = {}
+_table_locks_guard = threading.Lock()
+
+
+def _table_lock(kb_name: str) -> threading.Lock:
+    with _table_locks_guard:
+        return _table_locks.setdefault(kb_table_name(kb_name), threading.Lock())
+
+
+def _retag_node_content(raw: str, own: str, tags: str) -> str:
+    """
+    Update the copy of the metadata that LlamaIndex rebuilds retrieved chunks
+    from, keeping the tags out of what is embedded or shown to the model.
+    """
+    if not raw:
+        return raw
+    node = json.loads(raw)
+    node.setdefault("metadata", {}).update(provision_id=own, provision_ids=tags)
+    for key in ("excluded_embed_metadata_keys", "excluded_llm_metadata_keys"):
+        node[key] = list(dict.fromkeys(
+            [*(node.get(key) or []), *PROVISION_METADATA_KEYS]))
+    return json.dumps(node)
+
+
+def retag_citations(
+    kb_name: str, progress_cb: Callable[[str], None] | None = None,
+) -> int:
+    """
+    Re-run citation extraction over every chunk of a knowledge base and store the
+    result, adding the tag fields to tables built by earlier versions.  Text and
+    vectors are copied unchanged; nothing is re-embedded.  The table is replaced
+    in one step, and LanceDB keeps the previous version.
+
+    Returns the number of chunks tagged.
+    """
+    import pyarrow as pa
+
+    def log(msg: str) -> None:
+        logger.info(msg)
+        if progress_cb:
+            progress_cb(msg)
+
+    lock = _table_lock(kb_name)
+    if not lock.acquire(blocking=False):
+        raise RuntimeError(f"'{kb_name}' is being indexed. Try again when it finishes.")
+    try:
+        db = lancedb.connect(LANCEDB_DIR)
+        table_name = kb_table_name(kb_name)
+        if table_name not in db.table_names():
+            raise ValueError(f"'{kb_name}' has not been indexed yet.")
+        table = db.open_table(table_name)
+        version = table.version
+        data = table.to_arrow()
+        if not data.num_rows:
+            return 0
+
+        meta_at = data.schema.get_field_index("metadata")
+        known = known_cfr_parts()
+        default_title = kb_usc_title(kb_name)
+        if default_title:
+            log(f"{kb_name}: lists with no title are read as Title {default_title}")
+        batches = []
+        done = 0
+        for batch in data.to_batches(max_chunksize=2_000):
+            struct = batch.column(meta_at)
+            columns = dict(zip([f.name for f in struct.type], struct.flatten()))
+            texts = batch.column(data.schema.get_field_index("text")).to_pylist()
+            empty = [""] * batch.num_rows
+            owns = (
+                columns["provision_id"].to_pylist()
+                if "provision_id" in columns else empty
+            )
+            owns = [own or "" for own in owns]
+            tags = [
+                "[]" if own else chunk_tags(text or "", known, default_title)
+                for own, text in zip(owns, texts)
+            ]
+            updated = {
+                "provision_id": pa.array(owns, pa.string()),
+                "provision_ids": pa.array(tags, pa.string()),
+            }
+            if "_node_content" in columns:
+                updated["_node_content"] = pa.array([
+                    _retag_node_content(raw, own, tag) for raw, own, tag in
+                    zip(columns["_node_content"].to_pylist(), owns, tags)
+                ], columns["_node_content"].type)
+
+            # New fields go where ingestion puts them: before LlamaIndex's own
+            names = list(columns)
+            at = names.index("_node_content") if "_node_content" in names else len(names)
+            added = [n for n in PROVISION_METADATA_KEYS if n not in columns]
+            names[at:at] = added
+            columns.update(updated)
+            new_struct = pa.StructArray.from_arrays(
+                [columns[n] for n in names], names=names, mask=struct.is_null(),
+            )
+            arrays = list(batch.columns)
+            arrays[meta_at] = new_struct
+            batches.append(pa.RecordBatch.from_arrays(arrays, names=batch.schema.names))
+            done += batch.num_rows
+            log(f"{kb_name}: read citations from {done:,} of {data.num_rows:,} chunks")
+
+        new_data = pa.Table.from_batches(batches)
+        new_data = new_data.replace_schema_metadata(data.schema.metadata)
+        if db.open_table(table_name).version != version:
+            raise RuntimeError(
+                f"'{kb_name}' changed while its citations were being read; "
+                "nothing was written. Try again."
+            )
+        log(f"{kb_name}: saving…")
+        db.create_table(table_name, new_data, mode="overwrite")
+        return new_data.num_rows
+    finally:
+        lock.release()
 
 
 # ── Main entry point ──────────────────────────────────────────────────────────
 
 def ingest_folder(
+    kb_name: str,
+    folder: str,
+    embed_model: str = DEFAULT_EMBED_MODEL,
+    ollama_base: str = DEFAULT_OLLAMA_BASE,
+    progress_cb: Callable[[str], None] | None = None,
+    force_full: bool = False,
+    extensions: set[str] | None = None,
+) -> int:
+    """Run _ingest_folder() while holding the knowledge base's write lock."""
+    with _table_lock(kb_name):
+        return _ingest_folder(
+            kb_name, folder, embed_model, ollama_base, progress_cb,
+            force_full, extensions,
+        )
+
+
+def _ingest_folder(
     kb_name: str,
     folder: str,
     embed_model: str = DEFAULT_EMBED_MODEL,
@@ -932,7 +1071,8 @@ def ingest_folder(
     # ── Phase 2: Chunk ─────────────────────────────────────────────────────────
     log(f"\n── Phase 2: Chunking {extracted_files} document(s)…")
     nodes = splitter.get_nodes_from_documents(documents, show_progress=False)
-    _apply_chunk_metadata(db, table_name, nodes, log)
+    _apply_chunk_metadata(
+        db, table_name, nodes, log, kb_usc_title(kb_name))
     total_chunks = len(nodes)
     log(f"   {total_chunks} chunks created (chunk_size={CHUNK_SIZE}, overlap={CHUNK_OVERLAP})")
 

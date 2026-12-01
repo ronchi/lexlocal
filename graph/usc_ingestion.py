@@ -19,7 +19,7 @@ from lxml import etree
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from config import LEGAL_SOURCES_DIR
-from graph.citations import normalise, provision_id
+from graph.citations import normalise, provision_id, subsection_cite, with_subsections
 from graph.store import record_source, store_provisions
 
 USC_BASE = "https://uscode.house.gov/"
@@ -43,24 +43,29 @@ _STRUCTURAL = {
 
 _SECTION_NO = r"\d+[A-Za-z]{0,3}(?:-\d+[A-Za-z]?)?(?:\([A-Za-z0-9]+\))*"
 # "section 151", "sections 102 and 103", "section 122(b) or 111(a)"
+_ONE_SECTION_RE = re.compile(
+    r"(\d+[A-Za-z]{0,3}(?:-\d+[A-Za-z]?)?)((?:\([A-Za-z0-9]+\))*)")
+# A section, and any subsection of it, that a <ref> points to
+_REF_RE = re.compile(r"/us/usc/t(\w+)/s([^/]+)((?:/[^/]+)*)$")
 _SECTION_LIST_RE = re.compile(
     rf"\bsections?\s+({_SECTION_NO}(?:(?:\s*,\s*|\s+)(?:(?:and|or|through|to)\s+)?{_SECTION_NO})*)"
 )
 
 
-def same_title_references(body: str) -> list[str]:
+def same_title_references(body: str) -> list[tuple[str, list[str]]]:
     """
-    Section numbers a title refers to without naming a title.  References into
-    another title or into a named Act ("section 5 of the … Act") are excluded.
+    (section number, subsection levels) for the sections a title refers to without
+    naming a title.  References into another title or into a named Act ("section 5
+    of the … Act") are excluded.
     """
-    found: list[str] = []
+    found: dict[tuple, None] = {}
     for m in _SECTION_LIST_RE.finditer(body):
         following = body[m.end(): m.end() + 40]
         if re.match(r"\s+of\s+(?!this title)", following):
             continue
-        numbers = re.sub(r"\([A-Za-z0-9]+\)", "", m.group(1))
-        found += re.findall(r"\d+[A-Za-z]{0,3}(?:-\d+[A-Za-z]?)?", numbers)
-    return list(dict.fromkeys(found))
+        for number, levels in _ONE_SECTION_RE.findall(m.group(1)):
+            found[number, tuple(re.findall(r"[A-Za-z0-9]+", levels))] = None
+    return [(number, list(levels)) for number, levels in found]
 
 
 def find_title_zip(title_num: int, client: httpx.Client) -> str:
@@ -117,8 +122,80 @@ def _plain_text(element) -> str:
     return "\n".join(l for l in lines if l)
 
 
+def _references(elements: list, title_num) -> list[str]:
+    """
+    The ids referred to in these elements.  A reference to a subsection gives both
+    its id and the id of its whole section.
+    """
+    found: dict[str, None] = {}
+
+    def add(title, number: str, levels: list[str]) -> None:
+        section_id = provision_id("usc", title, number)
+        found[section_id] = None
+        found[with_subsections(section_id, levels)] = None
+
+    for element in elements:
+        for ref in element.iter(f"{_NS}ref"):
+            if m := _REF_RE.match(normalise(ref.get("href", ""))):
+                add(m.group(1), m.group(2), [p for p in m.group(3).split("/") if p])
+        for number, levels in same_title_references(normalise(_plain_text(element))):
+            add(title_num, number, levels)
+    return list(found)
+
+
+def _subsections(section, identifier: str, number: str, title_num) -> list[dict]:
+    """
+    One dict for every subdivision of a section, at every level, with the
+    references made in its own text (not in the subdivisions below it).
+    """
+    found: dict[str, dict] = {}
+    prefix = identifier + "/"
+    section_id = provision_id("usc", title_num, number)
+
+    def walk(element, parent_id: str) -> None:
+        for child in element:
+            if not isinstance(child.tag, str):
+                continue
+            name = etree.QName(child).localname
+            if name in _SKIP or name == "quotedContent":
+                continue
+            own_id = parent_id
+            path = normalise(child.get("identifier") or "")
+            if name in _STRUCTURAL and path.startswith(prefix):
+                levels = path[len(prefix):].split("/")
+                own_id = with_subsections(section_id, levels)
+                heading = child.find(f"{_NS}heading")
+                own_text = [
+                    c for c in child if isinstance(c.tag, str)
+                    and etree.QName(c).localname
+                    not in _STRUCTURAL | _SKIP | {"num", "heading"}
+                ]
+                refs = _references(own_text, title_num)
+                if own_id in found:  # the same number printed twice
+                    found[own_id]["refs"] = list(
+                        dict.fromkeys([*found[own_id]["refs"], *refs]))
+                else:
+                    shown = subsection_cite(number, levels)
+                    found[own_id] = {
+                        "id": own_id,
+                        "parent": parent_id,
+                        "cite": f"{title_num} U.S.C. § {shown}",
+                        "section": shown,
+                        "title": " ".join("".join(heading.itertext()).split())
+                        .rstrip(" .—-") if heading is not None else "",
+                        "refs": refs,
+                    }
+            walk(child, own_id)
+
+    walk(section, section_id)
+    return list(found.values())
+
+
 def parse_uslm(xml_bytes: bytes, title_num: int) -> list[dict]:
-    """Return provision dicts for every codified section in a USLM title."""
+    """
+    Return provision dicts for every codified section in a USLM title.  Each
+    section's "subsections" lists its subdivisions.
+    """
     parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=True)
     root = etree.fromstring(xml_bytes, parser)
     prefix = f"/us/usc/t{title_num}/s"
@@ -135,27 +212,14 @@ def parse_uslm(xml_bytes: bytes, title_num: int) -> list[dict]:
         heading = section.find(f"{_NS}heading")
         title = " ".join("".join(heading.itertext()).split()) if heading is not None else ""
 
-        body_parts = []
-        refs = []
-        for child in section:
-            if not isinstance(child.tag, str):
-                continue
-            name = etree.QName(child).localname
-            if name in ("num", "heading") or name in _SKIP:
-                continue
-            body_parts.append(_plain_text(child))
-            for ref in child.iter(f"{_NS}ref"):
-                m = re.match(r"(/us/usc/t\w+/s[^/]+)", normalise(ref.get("href", "")))
-                if m:
-                    target = re.match(r"/us/usc/t(\w+)/s(.+)", m.group(1))
-                    refs.append(provision_id("usc", *target.groups()))
-
-        number = identifier[len(prefix):]
-        body = "\n".join(p for p in body_parts if p)
-        refs += [
-            provision_id("usc", title_num, n)
-            for n in same_title_references(normalise(body))
+        content = [
+            child for child in section
+            if isinstance(child.tag, str)
+            and etree.QName(child).localname not in _SKIP | {"num", "heading"}
         ]
+        number = identifier[len(prefix):]
+        body = "\n".join(p for p in map(_plain_text, content) if p)
+        refs = _references(content, title_num)
         provisions.append({
             "id": provision_id("usc", title_num, number),
             "title_num": int(re.sub(r"\D", "", str(title_num))),
@@ -169,6 +233,7 @@ def parse_uslm(xml_bytes: bytes, title_num: int) -> list[dict]:
             ),
             "type": "usc",
             "refs": refs,
+            "subsections": _subsections(section, identifier, number, title_num),
         })
     return provisions
 

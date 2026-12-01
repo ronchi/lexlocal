@@ -9,7 +9,7 @@ identifiers and relationships are stored.
 import re
 from datetime import datetime
 
-from graph.citations import cite_for, extract_citations, provision_id
+from graph.citations import cite_for, subsection_citations
 from graph.schema import connect, rows
 
 _BATCH = 500
@@ -40,38 +40,87 @@ def quoted_terms(body: str) -> list[str]:
     return [m.group(1).strip(" ,") for m in _QUOTED_DEF_RE.finditer(body)]
 
 
-def _node_row(p: dict) -> dict:
+def _node_row(p: dict, not_own: set[str]) -> dict:
+    """
+    not_own  Ids that name another section although one of this section's
+             subsections would be written the same way.
+    """
     default_title = p["title_num"] if p["source"] == "CFR" else None
     targets = list(p.get("refs", []))
-    targets += [
-        provision_id(*c) for c in extract_citations(
-            p.get("body", ""), default_cfr_title=default_title,
-            part_references=default_title is not None,
-        )
-    ]
+    for _, full, section in subsection_citations(
+        p.get("body", ""), default_cfr_title=default_title,
+        part_references=default_title is not None,
+    ):
+        targets += [section, full]
     row = {k: p.get(k) for k in _COLUMNS}
     row["cite"] = cite_for(p["id"])
-    row["refs"] = sorted({t for t in targets if t != p["id"]})
+    # A section's links to its own subsections are containment, not citation
+    own = {p["id"], *(s["id"] for s in p.get("subsections", []))} - set(not_own)
+    row["refs"] = sorted(set(targets) - own)
     return row
+
+
+def _subsection_rows(section: dict, section_ids: set[str]) -> list[dict]:
+    """Node rows for a section's subsections, each with its "parent" id."""
+    found = []
+    # A subsection written like another section gives its parts to its own parent
+    stands_in: dict[str, str] = {}
+    for s in section.get("subsections", []):
+        parent = stands_in.get(s["parent"], s["parent"])
+        # 42 U.S.C. § 300g(1) and § 300g-1 share an id; the section takes it
+        if s["id"] in section_ids:
+            stands_in[s["id"]] = parent
+            continue
+        inside = (section["id"], s["id"] + "-")
+        refs = {
+            t for t in s.get("refs", [])
+            # Not itself, nor anything it is part of or that is part of it
+            if t != s["id"] and t != inside[0] and not t.startswith(inside[1])
+            and not s["id"].startswith(t + "-")
+        }
+        found.append({
+            "id": s["id"], "parent": parent, "cite": s["cite"],
+            "title": s["title"], "source": section["source"],
+            "type": f"{section['type']}-sub", "title_num": section["title_num"],
+            "part_num": section.get("part_num"), "section": s["section"],
+            "url": section.get("url"), "refs": sorted(refs),
+        })
+    return found
 
 
 def store_provisions(provisions: list[dict], scope_prefix: str, db_dir: str, log) -> int:
     """
-    Insert or update *provisions* and rebuild their definitions and links.  Every
-    provision id must start with *scope_prefix*; older provisions in that scope
-    that are no longer present are removed.
+    Insert or update *provisions* and rebuild their subsections, definitions and
+    links.  Every provision id must start with *scope_prefix*; older provisions in
+    that scope that are no longer present are removed.  Returns the number of
+    sections and subsections stored.
 
     Each provision dict has: id, title, source, type, title_num, section, url,
     body, and optionally part_num, refs (extra provision ids), definitions
-    [(term, text)] and standards [name].
+    [(term, text)], standards [name] and subsections [{id, parent, cite, title,
+    section, refs}].
     """
     by_id: dict[str, dict] = {}
     for p in provisions:
         if p["id"] in by_id:  # the same number printed twice: scan both texts
-            by_id[p["id"]]["body"] += "\n\n" + p["body"]
+            first = by_id[p["id"]]
+            first["body"] += "\n\n" + p["body"]
+            for key in ("refs", "subsections"):
+                first[key] = [*first.get(key, []), *p.get(key, [])]
         else:
             by_id[p["id"]] = dict(p)
-    node_rows = [_node_row(p) for p in by_id.values()]
+    section_ids = set(by_id)
+    section_rows = [_node_row(p, section_ids - {p["id"]}) for p in by_id.values()]
+    sub_rows: dict[str, dict] = {}
+    for p in by_id.values():
+        for row in _subsection_rows(p, section_ids):
+            if row["id"] in sub_rows:
+                sub_rows[row["id"]]["refs"] = sorted(
+                    {*sub_rows[row["id"]]["refs"], *row["refs"]})
+            else:
+                sub_rows[row["id"]] = row
+    node_rows = section_rows + list(sub_rows.values())
+    stored = {r["id"] for r in node_rows}
 
     with connect(db_dir, read_only=False) as conn:
         conn.execute("BEGIN TRANSACTION")
@@ -80,7 +129,7 @@ def store_provisions(provisions: list[dict], scope_prefix: str, db_dir: str, log
                 conn, "MATCH (p:Provision) WHERE p.id STARTS WITH $s RETURN p.id",
                 {"s": scope_prefix},
             )]
-            for batch in _chunks([i for i in old if i not in by_id]):
+            for batch in _chunks([i for i in old if i not in stored]):
                 conn.execute(
                     "MATCH (p:Provision) WHERE p.id IN $ids DETACH DELETE p",
                     {"ids": batch},
@@ -89,7 +138,7 @@ def store_provisions(provisions: list[dict], scope_prefix: str, db_dir: str, log
                 "MATCH (d:Definition) WHERE d.id STARTS WITH $s DETACH DELETE d",
                 {"s": scope_prefix},
             )
-            for rel in ("CITES", "INCORPORATES"):
+            for rel in ("CITES", "INCORPORATES", "CONTAINS"):
                 conn.execute(
                     f"MATCH (a:Provision)-[r:{rel}]->() "
                     "WHERE a.id STARTS WITH $s DELETE r",
@@ -105,9 +154,18 @@ def store_provisions(provisions: list[dict], scope_prefix: str, db_dir: str, log
             for batch in _chunks(node_rows):
                 conn.execute(
                     f"UNWIND $rows AS r MERGE (p:Provision {{id: r.id}}) SET {setters}",
+                    {"rows": [{k: r[k] for k in _COLUMNS} for r in batch]},
+                )
+            log(f"   Stored {len(section_rows):,} section(s) and "
+                f"{len(sub_rows):,} subsection(s).")
+            contains = [{"s": r["parent"], "d": r["id"]} for r in sub_rows.values()]
+            for batch in _chunks(contains):
+                conn.execute(
+                    "UNWIND $rows AS r "
+                    "MATCH (a:Provision {id: r.s}), (b:Provision {id: r.d}) "
+                    "CREATE (a)-[:CONTAINS]->(b)",
                     {"rows": batch},
                 )
-            log(f"   Stored {len(node_rows):,} provision identifier(s).")
 
             _store_definitions(conn, by_id, log)
             _store_standards(conn, by_id, log)
@@ -130,7 +188,7 @@ def store_provisions(provisions: list[dict], scope_prefix: str, db_dir: str, log
                     "RETURN p.id, p.refs",
                     {"s": scope_prefix},
                 )
-                for target in (refs or []) if target in by_id
+                for target in (refs or []) if target in stored
             ]
             for batch in _chunks(incoming):
                 conn.execute(

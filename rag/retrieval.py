@@ -20,7 +20,8 @@ from config import (
     LADYBUG_DIR, LANCEDB_DIR, DEFAULT_OLLAMA_BASE, DEFAULT_EMBED_MODEL, kb_table_name,
 )
 from graph.citations import cite_for
-from graph.query import scope_to_lancedb_filter
+from graph.query import scope_text_sections, scope_to_lancedb_filter
+from rag.citations import parse_ids
 
 TOP_K = 6
 # Chunks per KB examined by a research scope: a first pass, then a much deeper
@@ -184,10 +185,7 @@ def _chunk_provisions(metadata: dict) -> list[str]:
     """The provisions a chunk is the text of, or else cites."""
     if metadata.get("provision_id"):
         return [metadata["provision_id"]]
-    cited = metadata.get("provision_ids") or []
-    if isinstance(cited, str):
-        cited = cited.split(";")
-    return [c.strip() for c in cited if c.strip()]
+    return parse_ids(metadata.get("provision_ids") or [])
 
 
 def retrieve_with_scope(
@@ -198,7 +196,7 @@ def retrieve_with_scope(
     scope_ids: Sequence[str] | None = None,
     scope_hops: int = 1,
     top_k: int = TOP_K,
-) -> tuple[str, set[str], str]:
+) -> tuple[str, list[str], str]:
     """
     Vector retrieval limited to an attorney's research scope.
 
@@ -208,26 +206,29 @@ def retrieve_with_scope(
     repeated without the filter (any in-scope chunks stay at the top) and a
     warning is returned.
 
-    Returns (context, provision ids used, warning or "").
+    Returns (context, provision ids, warning or "").  The ids are those the
+    returned passages are the text of, or cite, in order of relevance.
     """
     available = _available_tables(kb_names) if kb_names else []
     if not available:
-        return _unavailable(kb_names), set(), ""
+        return _unavailable(kb_names), [], ""
 
     warning = ""
     nodes = None
-    allowed: set[str] = set()
     if scope_ids:
         try:
             allowed = set(scope_to_lancedb_filter(list(scope_ids), scope_hops, LADYBUG_DIR))
+            # A scoped subsection's text is stored under its whole section
+            texts = allowed.union(scope_text_sections(list(allowed), LADYBUG_DIR))
         except Exception as exc:
             logger.warning("Could not expand the research scope: %s", exc)
-            allowed = set(scope_ids)
+            allowed = texts = set(scope_ids)
         for pool in _SCOPE_POOLS:
             candidates = _search(query, available, embed_model, ollama_base, pool)
             kept = [
                 n for n in candidates
-                if allowed.intersection(_chunk_provisions(n.node.metadata))
+                if (texts if n.node.metadata.get("provision_id") else allowed)
+                .intersection(_chunk_provisions(n.node.metadata))
             ]
             if len(kept) >= top_k / 2:
                 break
@@ -249,11 +250,7 @@ def retrieve_with_scope(
             nodes = [*kept, *(n for n in nodes if n.node.text not in seen)]
             nodes = nodes[:top_k * len(available)]
 
-    used: set[str] = set()
+    used: dict[str, None] = {}
     for node in nodes:
-        meta = node.node.metadata
-        if meta.get("provision_id"):
-            used.add(meta["provision_id"])
-        elif allowed:
-            used.update(allowed.intersection(_chunk_provisions(meta)))
-    return _format(nodes), used, warning
+        used.update(dict.fromkeys(_chunk_provisions(node.node.metadata)))
+    return _format(nodes), list(used), warning

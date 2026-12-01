@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from graph.citations import extract_citations, known_cfr_parts, provision_id
+from graph.citations import known_cfr_parts, subsection_citations
 from graph.schema import connect, rows
 
 MAX_VIEW_NODES = 200
@@ -13,6 +13,9 @@ MAX_VIEW_NODES = 200
 MAX_SCOPE_IDS = 5_000
 _FIELDS = ("id", "cite", "title", "source", "url")
 _RETURN = ", ".join(f"p.{f}" for f in _FIELDS)
+
+# Sorts whole sections ahead of subsections
+_SECTIONS_FIRST = "CASE WHEN {}.type ENDS WITH '-sub' THEN 1 ELSE 0 END"
 
 _STOPWORDS = frozenset(
     "a an and are as at be by does do for from how in is it its of on or shall "
@@ -39,8 +42,8 @@ def search_provisions(
     """
     Search citations, headings and defined terms.  Results are ordered:
     provisions cited in the query, then those whose citation or heading contains
-    the whole query, then those matching its keywords.  When *allowed* is given,
-    only those provision ids are searched.
+    the whole query, then those matching its keywords, with sections ahead of
+    subsections.  When *allowed* is given, only those provision ids are searched.
     """
     query_text = (query_text or "").strip()
     if not query_text or (allowed is not None and not allowed):
@@ -67,6 +70,7 @@ def search_provisions(
             return []
 
         def add(condition: str, params: dict, order: str = "p.id") -> None:
+            order = f"{_SECTIONS_FIRST.format('p')}, {order}"
             if len(results) >= limit:
                 return
             where = " AND ".join([f"({condition})", *filters])
@@ -79,11 +83,13 @@ def search_provisions(
                 if len(results) < limit:
                     results.setdefault(row[0], _provision(row))
 
+        # A subsection asked for comes first, then its section
         cited = [
-            provision_id(*c)
-            for c in extract_citations(query_text, known_parts=known_cfr_parts())
+            pid for _, full, section in sorted(subsection_citations(
+                query_text, known_parts=known_cfr_parts()))
+            for pid in (full, section)
         ]
-        for pid in cited:
+        for pid in dict.fromkeys(cited):
             add("p.id = $id", {"id": pid})
 
         add(
@@ -142,9 +148,13 @@ def get_neighbors(
     db_path: str,
     hops: int = 1,
     limit_per_node: int = 20,
+    parts: bool = False,
 ) -> dict:
     """
-    Traverse outward from provision_ids up to hops steps.
+    Traverse outward from provision_ids up to hops steps, following citations
+    and incorporations (being part of a section is not a step).  With *parts*,
+    also include what each provision is part of and the subsections directly
+    below it.
     Returns {"nodes": [...], "edges": [...]} for rendering.  At most 200 nodes.
     With hops=0, returns just those provisions and the links among them.
     """
@@ -156,6 +166,18 @@ def get_neighbors(
 
     with connect(db_path) as conn:
         frontier = list(nodes)
+        if parts and frontier:
+            for end, other in (("a", "b"), ("b", "a")):
+                for row in rows(
+                    conn,
+                    # By label, so that a graph made without CONTAINS can be read
+                    "MATCH (a:Provision)-[r]->(b:Provision) "
+                    f"WHERE {end}.id IN $ids AND label(r) = 'CONTAINS' RETURN "
+                    f"{', '.join(f'{other}.{f}' for f in _FIELDS)} ORDER BY {other}.id",
+                    {"ids": list(nodes)[:len(seeds)]},
+                ):
+                    if len(nodes) < MAX_VIEW_NODES:
+                        nodes.setdefault(row[0], _provision(row))
         for _ in range(max(hops, 0)):
             if not frontier:
                 break
@@ -164,7 +186,9 @@ def get_neighbors(
             for row in rows(
                 conn,
                 "MATCH (a:Provision)-[r]->(p:Provision) WHERE a.id IN $ids "
-                f"RETURN a.id, label(r), {_RETURN} ORDER BY a.id, p.id",
+                "AND label(r) <> 'CONTAINS' "
+                f"RETURN a.id, label(r), {_RETURN} "
+                f"ORDER BY a.id, {_SECTIONS_FIRST.format('p')}, p.id",
                 {"ids": frontier},
             ):
                 origin, rel, found = row[0], row[1], _provision(row[2:])
@@ -190,32 +214,88 @@ def get_neighbors(
     return {"nodes": list(nodes.values()), "edges": list(edges.values())}
 
 
+def _descendants(conn, ids: list[str]) -> list[str]:
+    """Every subsection below any of these provisions."""
+    found: dict[str, None] = {}
+    frontier = list(ids)
+    while frontier:
+        below = [
+            r[0] for r in rows(
+                conn,
+                "MATCH (a:Provision)-[r]->(b:Provision) WHERE a.id IN $ids "
+                "AND label(r) = 'CONTAINS' RETURN b.id ORDER BY b.id",
+                {"ids": frontier},
+            )
+        ]
+        frontier = [i for i in below if i not in found]
+        found.update(dict.fromkeys(frontier))
+    return list(found)
+
+
 def scope_to_lancedb_filter(scope_ids: list[str], hops: int, db_path: str) -> list[str]:
     """
-    Expand scope_ids by hops (following links outward) and return every
-    provision id the agent may retrieve text for.  The scope ids are always
-    included, even if the graph does not hold them.  This is not subject to the
-    drawing limits of get_neighbors.
+    Expand scope_ids to include their subsections, then by hops (following
+    citations and incorporations outward), and return every provision id a chunk
+    may cite to be retrieved.  The scope ids are always included, even if the
+    graph does not hold them.  This is not subject to the drawing limits of
+    get_neighbors.  See scope_text_sections for the text of scoped subsections.
     """
     if not scope_ids:
         return []
     allowed = dict.fromkeys(scope_ids)
     with connect(db_path) as conn:
-        frontier = list(allowed) if conn is not None else []
+        if conn is None:
+            return list(allowed)
+        allowed.update(dict.fromkeys(_descendants(conn, list(allowed))))
+        # Subsections of the scope do not count against the limit on linked ones
+        limit = MAX_SCOPE_IDS + len(allowed) - len(set(scope_ids))
+        frontier = list(allowed)
         for _ in range(max(hops, 0)):
-            if not frontier or len(allowed) >= MAX_SCOPE_IDS:
+            if not frontier or len(allowed) >= limit:
                 break
             found = [
                 r[0] for r in rows(
                     conn,
-                    "MATCH (a:Provision)-[]->(b:Provision) WHERE a.id IN $ids "
-                    "RETURN DISTINCT b.id ORDER BY b.id",
+                    "MATCH (a:Provision)-[r]->(b:Provision) WHERE a.id IN $ids "
+                    "AND label(r) <> 'CONTAINS' RETURN DISTINCT b.id ORDER BY b.id",
                     {"ids": frontier},
                 )
             ]
             frontier = []
             for pid in found:
-                if pid not in allowed and len(allowed) < MAX_SCOPE_IDS:
+                if pid not in allowed and len(allowed) < limit:
                     allowed[pid] = None
                     frontier.append(pid)
     return list(allowed)
+
+
+def scope_text_sections(provision_ids: list[str], db_path: str) -> list[str]:
+    """
+    The sections containing any subsections among these ids, other than sections
+    already listed.  Statute text is stored by whole section, so this is where the
+    text of those subsections is.  It does not widen what a document may cite to
+    be in scope.
+    """
+    listed = set(provision_ids or [])
+    if not listed:
+        return []
+    sections: dict[str, None] = {}
+    with connect(db_path) as conn:
+        frontier, seen = list(listed) if conn is not None else [], set()
+        while frontier:
+            above = rows(
+                conn,
+                "MATCH (a:Provision)-[r]->(b:Provision) WHERE b.id IN $ids "
+                "AND label(r) = 'CONTAINS' RETURN a.id, a.type",
+                {"ids": frontier},
+            )
+            frontier = []
+            for parent, kind in above:
+                if parent in seen:
+                    continue
+                seen.add(parent)
+                if kind.endswith("-sub"):
+                    frontier.append(parent)
+                elif parent not in listed:
+                    sections[parent] = None
+    return list(sections)

@@ -31,9 +31,13 @@ REL_TABLES: dict[str, tuple[str, str]] = {
     "CITES":        ("Provision", "Provision"),
     "INCORPORATES": ("Provision", "Provision"),
     "AMENDS":       ("Provision", "Provision"),
+    # A section to its subsections, and a subsection to those below it
+    "CONTAINS":     ("Provision", "Provision"),
     "DEFINES":      ("Provision", "Definition"),
 }
 
+# Sections and subsections are both Provision nodes; a subsection's type ends in
+# "-sub" ("usc-sub", "cfr-sub") and a CONTAINS link joins it to what it is part of.
 # refs lists the provisions a section cites, including ones not loaded yet, so
 # that links can be completed when their targets are loaded later.
 _NODE_TABLES = (

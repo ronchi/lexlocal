@@ -19,14 +19,14 @@ MAX_NODES = 60
 _PROVISION_RELS = ("CITES", "INCORPORATES", "AMENDS")
 
 
-def short_label(node_id: str) -> str:
+def short_label(node_id: str, cite: str = "") -> str:
     """A citation short enough to fit in a diagram box."""
-    return cite_for(node_id).replace(" C.F.R. ", " CFR ")
+    return (cite or cite_for(node_id)).replace(" C.F.R. ", " CFR ")
 
 
-def long_label(node_id: str, title: str) -> str:
+def long_label(node_id: str, title: str, cite: str = "") -> str:
     """Citation and heading, for lists."""
-    label = short_label(node_id)
+    label = short_label(node_id, cite)
     return f"{label} — {title}" if title else label
 
 
@@ -54,9 +54,10 @@ def neighbourhood(
     """
     Provisions within *depth* links of the starting provisions, following links
     in either direction.  Only provisions from *sources* are reached or passed
-    through; the starting provisions are always kept.
+    through; the starting provisions are always kept.  Links lead to whole
+    sections: a subsection appears only if it is a starting provision.
 
-    Returns {"nodes": [{id, title, depth}] (nearest first),
+    Returns {"nodes": [{id, title, cite, depth}] (nearest first),
              "edges": [{source, target, type}],
              "omitted": number found but dropped by the size limit}.
     """
@@ -67,35 +68,43 @@ def neighbourhood(
     with connect(db_path) as conn:
         if conn is None:
             return {"nodes": [], "edges": [], "omitted": 0}
-        found = dict(rows(
-            conn, "MATCH (p:Provision) WHERE p.id IN $ids RETURN p.id, p.title",
-            {"ids": list(start_ids)},
-        )) if start_ids else {}
+        found = {
+            r[0]: (r[1], r[2]) for r in rows(
+                conn,
+                "MATCH (p:Provision) WHERE p.id IN $ids RETURN p.id, p.title, p.cite",
+                {"ids": list(start_ids)},
+            )
+        } if start_ids else {}
         for node_id in start_ids:
             if node_id in found:
-                nodes[node_id] = {"id": node_id, "title": found[node_id], "depth": 0}
+                title, cite = found[node_id]
+                nodes[node_id] = {
+                    "id": node_id, "title": title, "cite": cite, "depth": 0}
 
         frontier = list(nodes)
         for level in range(1, depth + 1):
             if not frontier:
                 break
-            reached: dict[str, str] = {}
+            reached: dict[str, tuple[str, str]] = {}
             for rel in _PROVISION_RELS:
-                for a_id, a_title, b_id, b_title in rows(
+                for row in rows(
                     conn,
                     f"MATCH (a:Provision)-[:{rel}]->(b:Provision) "
                     "WHERE a.id IN $ids OR b.id IN $ids "
-                    "RETURN a.id, a.title, b.id, b.title",
+                    "RETURN a.id, a.title, a.cite, a.type, "
+                    "b.id, b.title, b.cite, b.type",
                     {"ids": frontier},
                 ):
-                    for node_id, title in ((a_id, a_title), (b_id, b_title)):
-                        if node_id not in nodes and source_key(node_id) in allowed:
-                            reached[node_id] = title
+                    for node_id, title, cite, kind in (row[:4], row[4:]):
+                        if node_id not in nodes and source_key(node_id) in allowed \
+                                and not str(kind).endswith("-sub"):
+                            reached[node_id] = (title, cite)
             frontier = []
             for node_id in sorted(reached):
                 if len(nodes) < max_nodes:
+                    title, cite = reached[node_id]
                     nodes[node_id] = {
-                        "id": node_id, "title": reached[node_id], "depth": level,
+                        "id": node_id, "title": title, "cite": cite, "depth": level,
                     }
                     frontier.append(node_id)
                     omitted.discard(node_id)
@@ -167,6 +176,7 @@ def render_svg(graph: dict, selected: set[str], sources: list[str]) -> str:
         heading = "Start" if depth == 0 else f"{depth} link{'s' if depth > 1 else ''} away"
         out.append(f'<text x="{x}" y="{_PAD}" fill="#374151" font-weight="bold">{heading}</text>')
 
+    cites = {n["id"]: n.get("cite", "") for n in graph["nodes"]}
     for edge in graph["edges"]:
         (ax, ay), (bx, by) = place[edge["source"]], place[edge["target"]]
         ay, by = ay + _BOX_H // 2, by + _BOX_H // 2
@@ -182,14 +192,15 @@ def render_svg(graph: dict, selected: set[str], sources: list[str]) -> str:
         out.append(
             f'<path d="{path}" fill="none" stroke="#6b7280" '
             f'stroke-opacity="{0.75 if live else 0.2}"{dash} marker-end="url(#lx-arrow)">'
-            f'<title>{html.escape(short_label(edge["source"]))} '
-            f'{edge["type"].lower()} {html.escape(short_label(edge["target"]))}</title></path>'
+            f'<title>{html.escape(short_label(edge["source"], cites[edge["source"]]))} '
+            f'{edge["type"].lower()} '
+            f'{html.escape(short_label(edge["target"], cites[edge["target"]]))}</title></path>'
         )
 
     for node in graph["nodes"]:
         x, y = place[node["id"]]
         on = node["id"] in selected
-        label = short_label(node["id"])
+        label = short_label(node["id"], node.get("cite", ""))
         if len(label) > 26:
             label = label[:25] + "…"
         fill = colour.get(source_key(node["id"]), "#e5e7eb") if on else "#f9fafb"
@@ -197,7 +208,7 @@ def render_svg(graph: dict, selected: set[str], sources: list[str]) -> str:
         dash = "" if on else ' stroke-dasharray="4 3"'
         weight = 2.5 if node["depth"] == 0 and on else 1
         out.append(
-            f'<g><title>{html.escape(long_label(node["id"], node["title"]))}'
+            f'<g><title>{html.escape(long_label(node["id"], node["title"], node.get("cite", "")))}'
             f'{"" if on else " (not selected)"}</title>'
             f'<rect x="{x}" y="{y}" width="{_BOX_W}" height="{_BOX_H}" rx="6" '
             f'fill="{fill}" stroke="{border}" stroke-width="{weight}"{dash}/>'

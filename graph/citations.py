@@ -6,6 +6,11 @@ A citation is a tuple (kind, title, section):
     ("usc", 26, "501")      →  provision id  USC-26-501
     ("cfr", 49, "192.611")  →  provision id  CFR-49-192-611
 A CFR section of "192" (a whole part) resolves to that part's first section.
+
+A subsection adds its levels to the section's id:
+    35 U.S.C. § 102(a)(1)   →  USC-35-102-a-1
+An id cannot say on its own whether its last piece is a subsection or part of a
+hyphenated section number (USC-42-2000e-2); the legal graph records which.
 """
 
 import re
@@ -14,10 +19,17 @@ _DASHES = str.maketrans({c: "-" for c in "‐‑‒–—−"})
 
 # 26 U.S.C. § 501   /   49 U.S.C. 60101   /   26 U.S.C. §§ 501
 USC_RE = re.compile(r"(\d+)\s+U\.?\s?S\.?\s?C\.?(?!\s*A)\s*(?:§+\s*)?(\d+[A-Za-z0-9\-]*)")
-# section 501 of title 26
+# One section number in a list, and the subsections written against it
+_USC_ITEM = r"\d+[A-Za-z]{0,3}(?:-\d+[A-Za-z]{0,3})*"
+_CFR_ITEM = r"\d+\.\d+[a-z]?(?:-\d+(?!\d|\.\d))?"
+_PART_ITEM = r"\d{1,4}"
+_SUBS = r"(?:\([A-Za-z0-9]{1,4}\))*"
+_SEPARATOR = r"(?:\s*[,;]\s*(?:(?:and|or|&)\s+)?|\s+(?:and|or|&|through|to)\s+)"
+# section 501 of title 26  /  sections 102, 103, and 112 of title 35
 USC_OF_TITLE_RE = re.compile(
-    r"\bsections?\s+(\d+[A-Za-z0-9\-]*)(?:\([A-Za-z0-9]+\))*\s+of\s+title\s+(\d+)",
-    re.IGNORECASE,
+    rf"(?:\b[Ss](?:ECTIONS?|ections?)\s+|§§?\s*)({_USC_ITEM}{_SUBS}"
+    rf"(?:{_SEPARATOR}(?:{_USC_ITEM}{_SUBS}|(?:\([A-Za-z0-9]{{1,4}}\))+))*)"
+    r",?\s+of\s+[Tt](?:itle|ITLE)\s+(\d+)"
 )
 # 49 CFR 192.611  /  49 C.F.R. § 192.611  /  49 CFR Part 192  /  49 CFR 195
 CFR_RE = re.compile(
@@ -30,9 +42,40 @@ PART_RE = re.compile(r"\b[Pp]art\s+(\d{1,4})\b(?!\.\d)")
 
 # How far around a bare "§ 192.611" to look for confirming context
 _CONTEXT_CHARS = 150
+# How far back a "§§" list looks for the U.S.C. title it belongs to
+_TITLE_REACH = 300
+
+# "§§ 102, 103" with no title of its own
+_BARE_LIST_RE = re.compile(rf"§§\s*(?={_USC_ITEM}(?![A-Za-z0-9]|\.\d))")
+# Words before "§§" showing that it belongs to some other body of law
+_OTHER_LAW_RE = re.compile(
+    r"(?:Code|CODE|Stat|Ann|Laws?|Rules?|R\.|(?<![.\w])C\.|U\.C\.C\.|MPEP|"
+    r"M\.P\.E\.P\.|TMEP|U\.S\.S\.G\.|Guidelines|Agreement|Contract|Lease|"
+    r"(?<!Patent )Act|\btit\.\s*\d+[A-Za-z]?,|"
+    r"Restatement(?:\s+\([^)]*\))?[^.;§]{0,30})\s*$"
+)
+# Words after a list showing the same: "§§ 3 and 4 of this Agreement"
+_OTHER_DOCUMENT_RE = re.compile(
+    r"(?:\([A-Za-z0-9]{1,4}\))*,?\s*(?:hereof\b|herein\b|of\s+(?:this|that|the|said)\s+"
+    r"(?!Patent Act|[Tt]itle)(?:(?:[A-Z][\w'.-]*\s+){0,5}?(?:Act|Code|Agreement|"
+    r"Contract|Lease|Plan|Policy|Bylaws|Rules|Constitution|Restatement)\b|"
+    r"(?:act|code|agreement|contract|lease|plan|policy|bylaws)\b))"
+)
+# A number followed by one of these is a quantity, a date or a case volume
+_NOT_A_SECTION_RE = re.compile(
+    r"\s*(?:%|(?:percent|years?|days?|months?|weeks?|hours?|others?|million|billion|"
+    r"times|claims?|feet|foot|inches|miles|dollars|January|February|March|April|"
+    r"May|June|July|August|September|October|November|December)\b)"
+    r"|\s+(?:[A-Z]\.|So\.|Fed\.|Stat\.|Cir\b|S\.\s?Ct|USC\b|CFR\b|U\.?S\.?C)"
+)
 
 # Parts that make a bare "§ x.y" recognisable even before anything is loaded
 PHMSA_PARTS = {49: [191, 192, 193, 194, 195, 196, 197, 198, 199]}  # Pipeline safety
+
+# "(a)(1)" written directly against a section number
+_SUBSECTIONS_RE = re.compile(r"(?:\([A-Za-z0-9]{1,4}\))+")
+_SUBSECTION_RE = re.compile(r"\(([A-Za-z0-9]{1,4})\)")
+_YEAR_RE = re.compile(r"(?:1[789]|20)\d\d")
 
 _USC_ID_RE = re.compile(r"^USC-(\d+[a-z]?)-(.+)$")
 _CFR_ID_RE = re.compile(r"^CFR-(\d+)-(\d+)-(.+)$")
@@ -48,6 +91,28 @@ def provision_id(kind: str, title, section: str) -> str:
         return f"USC-{title}-{section}"
     part, _, number = section.partition(".")
     return f"CFR-{title}-{part}-{number or '1'}"
+
+
+def subsection_levels(text: str) -> list[str]:
+    """The levels of "(a)(1)" at the start of *text*; a year is not a level."""
+    m = _SUBSECTIONS_RE.match(text or "")
+    if not m:
+        return []
+    levels: list[str] = []
+    for level in _SUBSECTION_RE.findall(m.group(0)):
+        if _YEAR_RE.fullmatch(level):
+            break
+        levels.append(level)
+    return levels
+
+
+def with_subsections(section_id: str, levels: list[str]) -> str:
+    return "-".join([section_id, *levels])
+
+
+def subsection_cite(section_cite: str, levels: list[str]) -> str:
+    """"35 U.S.C. § 102" and ["a", "1"] give "35 U.S.C. § 102(a)(1)"."""
+    return section_cite + "".join(f"({level})" for level in levels)
 
 
 def source_key(node_id: str) -> str:
@@ -88,6 +153,111 @@ def extract_citations(
     """
     Return the citations found in *text*, in order of first appearance.
 
+    The arguments are those of locate_citations().
+    """
+    found = locate_citations(
+        text, default_cfr_title, known_parts, part_references, whole_parts,
+    )
+    return list(dict.fromkeys(c for _, _, c in found))
+
+
+def subsection_citations(text: str, **kwargs) -> list[tuple[int, str, str]]:
+    """
+    Return [(position, id, whole-section id)] for the statute and regulation
+    citations in *text*.  The two ids are the same unless a subsection is cited.
+    The keyword arguments are those of locate_citations().
+    """
+    text = normalise(text)
+    found = []
+    for start, end, citation in locate_citations(text, **kwargs):
+        section_id = provision_id(*citation)
+        levels: list[str] = []
+        # A citation to a whole part has no subsections
+        if citation[0] == "usc" or "." in str(citation[2]):
+            # "section 102(a) of title 35" has the subsection inside the match
+            inside = _SUBSECTIONS_RE.search(text[start:end])
+            levels = subsection_levels(
+                inside.group(0) if inside else text[end:end + 40])
+        found.append((start, with_subsections(section_id, levels), section_id))
+    return found
+
+
+def _list_items(
+    text: str, position: int, item: str, first: str, plural: bool,
+) -> list[tuple[int, int, str]]:
+    """
+    The further section numbers of a list that continues at *position*, as
+    (start, end, number): the "103" and "112" of "§§ 102, 103, and 112".
+
+    first    The number that opened the list.
+    plural   The list was announced by "§§" or "sections".  Without that, a
+             following number has to look more like the first one to count.
+    """
+    separator = rf"{_SEPARATOR}|\s*-\s*(?=\(|§|\d+\.\d)"
+    # A footnote number may be stuck to a section without a decimal: "409.1 The"
+    decimal = r"\.\d" if "." in item else r"\.\d(?!\d?\s+[A-Z])"
+    next_re = re.compile(
+        rf"(?:{separator})(?P<mark>§+\s*)?(?P<number>{item})"
+        rf"(?![A-Za-z0-9]|{decimal}){_SUBS}"
+    )
+    # "§§ 102(a) and (b), 103": a further subsection does not end the list
+    subsection_re = re.compile(rf"(?:{separator})(?:\([A-Za-z0-9]{{1,4}}\))+")
+    own_subsections = re.compile(_SUBS)
+    position = own_subsections.match(text, position).end()
+    found: list[tuple[int, int, str]] = []
+    while True:
+        if skipped := subsection_re.match(text, position):
+            position = skipped.end()
+            continue
+        m = next_re.match(text, position)
+        if not m:
+            break
+        number, marked = m.group("number"), bool(m.group("mark"))
+        if _NOT_A_SECTION_RE.match(text, m.end()):
+            break
+        if not (plural or marked):
+            lead, first_lead = (re.match(r"\d+", n).group() for n in (number, first))
+            if "." in item:
+                if lead != first_lead:  # another part: "§ 192.5, 2.5 inches"
+                    break
+            elif len(lead) < len(first_lead) or _YEAR_RE.fullmatch(number) \
+                    or re.match(r"\s*(?:through|to|;)", text[position:]):
+                break
+        found.append((m.start("number"), m.end("number"), number))
+        position = m.end()
+    return found
+
+
+def range_ends(number: str, plural: bool) -> list[str]:
+    """
+    "§§ 102-105" names two sections, whereas "2000e-2" and "300-1" are single
+    ones.  Only the ends of a range are known to be cited.  A shortened range,
+    "§§ 410-11", could be either, so it is tagged both ways.
+    """
+    m = re.fullmatch(r"(\d+)-(\d+)", number) if plural else None
+    if not m:
+        return [number]
+    first, last = m.groups()
+    if len(first) <= len(last):
+        return [first, last] if int(first) < int(last) else [number]
+    if len(first) >= 3 and len(last) == 2 and int(first[:-2] + last) > int(first):
+        return [number, first, first[:-2] + last]
+    return [number]
+
+
+def locate_citations(
+    text: str,
+    default_cfr_title: int | None = None,
+    known_parts: dict[int, set[int]] | None = None,
+    part_references: bool = False,
+    whole_parts: bool = True,
+    default_usc_title: int | str | None = None,
+) -> list[tuple[int, int, tuple[str, int, str]]]:
+    """
+    Return every citation in *text* as (start, end, citation), in order of
+    appearance.  Positions refer to normalise(text), which has the same length
+    as *text*.
+
     default_cfr_title  Title that bare "§ x.y" references belong to (set when
                        the text is itself a CFR section).
     known_parts        {title: {part, …}} used to accept bare "§ x.y" in other
@@ -95,18 +265,67 @@ def extract_citations(
     part_references    Also treat "part 195" as a reference within
                        default_cfr_title.
     whole_parts        Include citations to a whole part ("49 CFR Part 192").
+    default_usc_title  Title for a "§§" list when no title is named in it or
+                       shortly before it.
     """
     text = normalise(text)
-    found: list[tuple[int, tuple[str, int, str]]] = []
+    found: list[tuple[int, int, tuple[str, int, str]]] = []
 
-    for m in USC_RE.finditer(text):
-        found.append((m.start(), ("usc", int(m.group(1)), m.group(2).rstrip("-"))))
-    for m in USC_OF_TITLE_RE.finditer(text):
-        found.append((m.start(), ("usc", int(m.group(2)), m.group(1).rstrip("-"))))
+    def add_list(start: int, end: int, kind: str, title, first: str,
+                 plural: bool) -> None:
+        """A citation and any further sections listed after it."""
+        item = _USC_ITEM if kind == "usc" else _CFR_ITEM if "." in first else _PART_ITEM
+        items = [(start, end, first)]
+        items += _list_items(text, end, item, first, plural)
+        for item_start, item_end, number in items:
+            for each in range_ends(number, plural) if kind == "usc" else [number]:
+                found.append((item_start, item_end, (kind, title, each)))
+
+    full_usc = list(USC_RE.finditer(text))
+    for m in full_usc:
+        add_list(m.start(), m.end(), "usc", int(m.group(1)),
+                 m.group(2).rstrip("-"), "§§" in m.group(0))
+    of_title = list(USC_OF_TITLE_RE.finditer(text))
+    for m in of_title:
+        title = int(m.group(2))
+        plural = m.group(0).startswith("§§") or m.group(0)[:8].lower() == "sections"
+        # Subsections standing alone, as in "102(a) or (b)", are passed over
+        for item in re.finditer(
+            rf"(?<![A-Za-z0-9(]){_USC_ITEM}(?![A-Za-z0-9)])", m.group(1),
+        ):
+            start = m.start(1) + item.start()
+            for each in range_ends(item.group(), plural):
+                found.append((start, start + len(item.group()), ("usc", title, each)))
     full_cfr = list(CFR_RE.finditer(text))
     for m in full_cfr:
         if whole_parts or "." in m.group(2):
-            found.append((m.start(), ("cfr", int(m.group(1)), m.group(2))))
+            add_list(m.start(), m.end(), "cfr", int(m.group(1)), m.group(2),
+                     "§§" in m.group(0) or "arts" in m.group(0))
+
+    # "§§ 102 and 103" after "35 U.S.C. § 101" belongs to the same title
+    titled = [*full_usc, *full_cfr, *of_title]
+    for m in _BARE_LIST_RE.finditer(text):
+        if any(f.start() <= m.start() < f.end() for f in titled) \
+                or _OTHER_LAW_RE.search(text[max(0, m.start() - 60): m.start()]):
+            continue
+        before = [
+            (named.start(), int(named.group(1)), named.group(2))
+            for named in re.finditer(
+                r"(\d+)\s+(U\.?\s?S\.?\s?C\b|C\.?\s?F\.?\s?R\b)",
+                text[max(0, m.start() - _TITLE_REACH): m.start()])
+        ]
+        if before:  # a C.F.R. title nearer than any other rules out the U.S.C.
+            title = before[-1][1] if before[-1][2].startswith("U") else None
+        else:
+            title = default_usc_title
+        if not title:  # None, or "" from a KB without a default
+            continue
+        first = re.compile(_USC_ITEM).match(text, m.end())
+        items = _list_items(text, first.end(), _USC_ITEM, first.group(), True)
+        end = items[-1][1] if items else first.end()
+        if _OTHER_DOCUMENT_RE.match(text, end):
+            continue
+        add_list(m.start(), first.end(), "usc", title, first.group(), True)
     titles_named = [
         (m.start(), int(m.group(1)))
         for m in re.finditer(r"(\d+)\s+C\.?\s?F\.?\s?R\b", text)
@@ -117,8 +336,9 @@ def extract_citations(
             continue  # already read as part of "49 C.F.R. § 192.611"
         section = m.group(1)
         part = int(section.split(".")[0])
+        plural = m.group(0).startswith("§§")
         if default_cfr_title is not None:
-            found.append((m.start(), ("cfr", default_cfr_title, section)))
+            add_list(m.start(), m.end(), "cfr", default_cfr_title, section, plural)
             continue
         # The closest "N CFR" nearby, preferring one that comes before
         nearby = [
@@ -127,19 +347,19 @@ def extract_citations(
             if abs(at - m.start()) <= _CONTEXT_CHARS
         ]
         if nearby:
-            found.append((m.start(), ("cfr", min(nearby)[2], section)))
+            add_list(m.start(), m.end(), "cfr", min(nearby)[2], section, plural)
             continue
         owners = [t for t, parts in (known_parts or {}).items() if part in parts]
         # Accept a known part number only when it identifies a single title
         if len(owners) == 1:
-            found.append((m.start(), ("cfr", owners[0], section)))
+            add_list(m.start(), m.end(), "cfr", owners[0], section, plural)
 
     if part_references and default_cfr_title is not None:
         for m in PART_RE.finditer(text):
             # "1 CFR part 51" is already covered by CFR_RE with its own title
             if re.search(r"C\.?F\.?R\.?\s*$", text[max(0, m.start() - 10): m.start()]):
                 continue
-            found.append((m.start(), ("cfr", default_cfr_title, m.group(1))))
+            found.append((m.start(), m.end(), ("cfr", default_cfr_title, m.group(1))))
 
     found.sort(key=lambda item: item[0])
-    return list(dict.fromkeys(c for _, c in found))
+    return found

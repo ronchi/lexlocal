@@ -224,8 +224,13 @@ from config import (
     load_settings,
     save_settings,
     set_kb_extensions,
+    kb_usc_title,
+    parse_usc_title,
+    set_kb_usc_title,
     LADYBUG_DIR,
+    LANCEDB_DIR,
     PLANS_DIR,
+    APP_VERSION,
 )
 from agents.legal_agent import ResearchTrace, run_agent
 from graph.explore import (
@@ -235,9 +240,17 @@ from graph.explore import (
     render_svg,
     short_label,
 )
-from graph.query import get_neighbors, get_provisions
+from graph.availability import graph_available
+from graph.lexlocal_query import get_edges, get_neighborhood, lookup_provisions
+from graph.query import get_provisions
 from graph.scope import ScopeError, load_scope, save_scope
-from graph.visualize import render_graph_html
+from graph.visualize import (
+    render_kb_citation_map,
+    render_provenance_map,
+    render_superposition,
+)
+from rag.citation_index import build_kb_citation_index, untagged_kbs
+from rag.citations import drop_subsections
 from agents.mind_map import (
     PlanError,
     generate_mind_map,
@@ -309,9 +322,13 @@ _DEFAULT_FILE_TYPES = [".pdf", ".docx", ".md", ".txt", ".xml"]
 
 _NO_SCOPE = {"ids": [], "hops": 1}
 _NO_PROVENANCE = (
-    "<p style='color:#888;padding:1em'>No graph provisions were consulted for "
-    "this response.</p>"
+    "<p style='color:#888;padding:1em'>Run a prompt to see provenance.</p>"
 )
+_PROVENANCE_COLUMNS = ["ID", "Citation", "Title", "Source"]
+_NO_GRAPH_MESSAGE = "LexGraph not available — showing KB citations only."
+# Gradio's "hidden" keeps a panel on the page while not showing it.  With
+# visible=False, a panel holding a table can fail to appear when revealed.
+_HIDDEN = "hidden"
 
 
 def _scope_summary(scope: dict) -> str:
@@ -342,22 +359,183 @@ def _warning_block(warnings: list[str]) -> str:
     return "".join(f"> ⚠ **Research scope:** {w}\n\n" for w in warnings)
 
 
-def _provenance_view(ids: list[str]) -> str:
-    """The graph of the provisions a response consulted."""
-    if not ids:
-        return _NO_PROVENANCE
+# ---------------------------------------------------------------------------
+# Knowledge-base citation maps and response provenance
+# ---------------------------------------------------------------------------
+
+def _empty_neighborhood() -> dict:
+    return {"seed_nodes": [], "neighbor_nodes": [], "edges": [], "truncated": False}
+
+
+def _note_html(text: str) -> str:
+    return f"<p style='color:#888;padding:1em'>{html.escape(text)}</p>"
+
+
+def on_kb_selected(kb_names: list[str], hops: int):
+    """
+    Called when the knowledge-base selection or the hop slider changes.  Builds
+    the citation index, draws the KB Citation Map and, if LexGraph has loaded
+    anything, draws the knowledge base over its neighbourhood in the graph.
+
+    Returns (citation index, provision ids, neighbourhood, citation map,
+    superposition, status).
+    """
+    if not kb_names:
+        return (
+            {}, [], _empty_neighborhood(),
+            _note_html("Select KB(s) above to populate."),
+            _note_html("Select a KB above."),
+            "Select a knowledge base to generate citation maps.",
+        )
     try:
-        graph = get_neighbors(ids, LADYBUG_DIR, hops=0)
+        index = build_kb_citation_index(kb_names, LANCEDB_DIR)
+        untagged = untagged_kbs(kb_names, LANCEDB_DIR)
     except Exception as exc:
-        return f"<p style='padding:1em'>Could not read the legal graph: {html.escape(str(exc))}</p>"
-    if not graph["nodes"]:
-        return _NO_PROVENANCE
-    title = ""
-    if len(ids) > len(graph["nodes"]):
-        title = f"Showing {len(graph['nodes'])} of {len(ids)} provisions consulted"
-    return render_graph_html(
-        graph, highlight_ids=set(ids), height="420px", title=title,
+        message = f"Could not read the knowledge bases: {exc}"
+        return (
+            {}, [], _empty_neighborhood(), _note_html(message),
+            _note_html(message), f"⚠ {message}",
+        )
+    provision_ids = list(index)  # most cited first
+    citation_map = render_kb_citation_map(provision_ids, kb_names)
+    neighborhood = _empty_neighborhood()
+    status = f"KB: {len(provision_ids):,} citations found."
+
+    if not graph_available(LADYBUG_DIR):
+        superposition = _note_html(_NO_GRAPH_MESSAGE)
+        status += f" {_NO_GRAPH_MESSAGE}"
+    elif not provision_ids:
+        superposition = _note_html("No citations found — try re-indexing citations.")
+        status = "No citations found. Try Re-index Citations."
+    else:
+        neighborhood = get_neighborhood(provision_ids, LADYBUG_DIR, hops=int(hops))
+        if neighborhood["error"]:
+            message = f"Could not read the legal graph: {neighborhood['error']}"
+            superposition = _note_html(message)
+            status += f" ⚠ {message}"
+        else:
+            superposition = render_superposition(
+                neighborhood["seed_nodes"], neighborhood["neighbor_nodes"],
+                neighborhood["edges"], kb_names, int(hops),
+                neighborhood["truncated"],
+            )
+            status += (
+                f" LexGraph: {neighborhood['seed_total']:,} matched, "
+                f"{neighborhood['neighbor_total']:,} nearby (gap) provisions at "
+                f"{int(hops)} hop(s)."
+            )
+            if neighborhood["truncated"]:
+                status += (
+                    " ⚠ Node cap reached — only part is drawn; reduce hops or "
+                    "narrow the KB selection."
+                )
+    if untagged:
+        status += (
+            f"\n\n⚠ Not yet tagged with citations: {', '.join(untagged)}. Use "
+            "**Re-index Citations** to include them."
+        )
+    return index, provision_ids, neighborhood, citation_map, superposition, status
+
+
+def on_reindex_citations(kb_names: list[str]):
+    """
+    Re-run citation extraction over the stored chunks of the selected knowledge
+    bases, without re-embedding.  Yields progress for the status box.
+    """
+    from rag.ingestion import retag_citations
+
+    if not kb_names:
+        yield gr.update(value="Select a KB first.", visible=True)
+        return
+    log_q: queue.Queue[str | None] = queue.Queue()
+    results: list[str] = []
+
+    def worker():
+        for kb_name in kb_names:
+            try:
+                count = retag_citations(kb_name, log_q.put)
+                results.append(f"✓ {kb_name}: re-indexed {count:,} chunks.")
+            except Exception as exc:
+                results.append(f"✗ {kb_name}: {exc}")
+        log_q.put(None)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    current = "Re-indexing citations…"
+    yield gr.update(value=current, visible=True)
+    while True:
+        try:
+            message = log_q.get(timeout=2)
+        except queue.Empty:
+            message = current
+        if message is None:
+            break
+        current = message
+        yield gr.update(value="\n".join([*results, current]), visible=True)
+    yield gr.update(value="\n".join(results), visible=True)
+
+
+def on_save_usc_title(name: str, title: str):
+    """
+    Save a knowledge base's default U.S.C. title and, if it is indexed, tag its
+    chunks again so the setting takes effect.  Yields progress for the status box.
+    """
+    if not name:
+        yield gr.update(value="Select a KB first.", visible=True)
+        return
+    try:
+        title = set_kb_usc_title(name, title)
+    except (KeyError, ValueError) as exc:
+        yield gr.update(value=f"⚠ {exc.args[0]}", visible=True)
+        return
+    saved = (
+        f"✓ {name}: “§§” lists with no title are read as Title {title}." if title
+        else f"✓ {name}: no default title; “§§” lists with no title are not tagged."
     )
+    if not load_registry()[name].get("indexed"):
+        yield gr.update(
+            value=f"{saved}\nIt applies when the KB is indexed.", visible=True)
+        return
+    for update in on_reindex_citations([name]):
+        yield gr.update(value=f"{saved}\n{update['value']}", visible=True)
+
+
+def after_agent_response(
+    traversal_ids: list[str], kb_neighborhood: dict, kb_provision_ids: list[str],
+):
+    """
+    The provenance of a response: (accordion visibility, map, table rows).  The
+    accordion stays hidden when the response consulted no provisions.
+    """
+    if not traversal_ids:
+        return gr.update(visible=_HIDDEN), _NO_PROVENANCE, _provenance_table([])
+    neighborhood = kb_neighborhood or _empty_neighborhood()
+    nodes: dict[str, dict] = {}
+    edges = list(neighborhood.get("edges", []))
+    if graph_available(LADYBUG_DIR):
+        nodes = {n["id"]: n for n in lookup_provisions(traversal_ids, LADYBUG_DIR)}
+        # Links among consulted provisions that are outside the KB drawing
+        edges += get_edges(list(nodes), LADYBUG_DIR)
+    drawing = render_provenance_map(
+        traversed_ids=traversal_ids,
+        all_seed_ids=kb_provision_ids or [],
+        neighbor_nodes=neighborhood.get("neighbor_nodes", []),
+        edges=edges,
+    )
+    table = []
+    for pid in traversal_ids:
+        n = nodes.get(pid, {})
+        table.append([
+            pid,
+            n.get("cite") or pid,
+            n.get("title", ""),
+            n.get("source") or (pid.split("-")[0] if "-" in pid else ""),
+        ])
+    return gr.update(visible=True), drawing, _provenance_table(table)
+
+
+def _provenance_table(table: list[list]) -> pd.DataFrame:
+    return pd.DataFrame(table, columns=_PROVENANCE_COLUMNS)
 
 
 _PLAN_COLUMNS = ["ID", "Task", "Depth", "Include"]
@@ -461,7 +639,7 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
         save_settings({**_settings, "sum_model": _active_sum_model})
         _settings["sum_model"] = _active_sum_model
 
-    with gr.Blocks(title="LexLocal — Legal AI Assistant") as demo:
+    with gr.Blocks(title=f"LexLocal {APP_VERSION} — Legal AI Assistant") as demo:
 
         header = gr.HTML()
 
@@ -470,6 +648,11 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
         # The attorney's research scope, and what the last chat response consulted
         active_scope = gr.State(dict(_NO_SCOPE))
         _traversal = gr.State([])
+        # The selected KBs' citations ({provision id: [chunk ids]}), the ids
+        # alone, and their neighbourhood in the legal graph
+        kb_citation_index = gr.State({})
+        kb_provision_ids = gr.State([])
+        kb_neighborhood = gr.State(_empty_neighborhood())
 
         # No background timers for KB or URL — refreshes are triggered explicitly
         # after each mutating operation so the UI is never interrupted mid-scroll.
@@ -596,6 +779,14 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                         label="File types to ingest",
                         info="Saved with the KB and reused when it is re-indexed.",
                     )
+                    kb_usc_input = gr.Textbox(
+                        label="Default U.S.C. title (optional)",
+                        placeholder="e.g. 35",
+                        info=(
+                            "Used to tag a list such as “§§ 102, 103, and 112” "
+                            "when no title is named nearby."
+                        ),
+                    )
                     with gr.Row():
                         add_btn    = gr.Button("Add KB (no index)", variant="secondary")
                         ingest_btn = gr.Button("Add + Ingest Now",  variant="primary")
@@ -624,6 +815,19 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                             "Checked = drop table and re-embed everything from scratch "
                             "(use when switching embedding models)."
                         ),
+                    )
+
+                    gr.Markdown("#### § Default U.S.C. Title")
+                    with gr.Row():
+                        modify_usc_tb = gr.Textbox(
+                            label="Title for “§§” lists with none named",
+                            placeholder="e.g. 35 (blank = none)",
+                            scale=3,
+                        )
+                        usc_save_btn = gr.Button(
+                            "Save & Re-tag", variant="secondary", scale=1)
+                    usc_status = gr.Textbox(
+                        show_label=False, lines=3, interactive=False, visible=False,
                     )
 
                     gr.Markdown("#### ✏ Rename Knowledge Base")
@@ -944,6 +1148,18 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                     chat_kb_refresh_btn = gr.Button(
                         "↺ Refresh KB List", size="sm", variant="secondary"
                     )
+                    hop_slider = gr.Slider(
+                        minimum=1, maximum=3, value=1, step=1,
+                        label="Neighbor hops (LexGraph superposition depth)",
+                        info="1 = direct neighbors only. 2–3 = broader context, slower.",
+                    )
+                    reindex_citations_btn = gr.Button(
+                        "Re-index Citations (eyecite)", variant="secondary",
+                        size="sm",
+                    )
+                    reindex_citations_status = gr.Textbox(
+                        label="Re-index status", interactive=False, visible=False,
+                    )
                     gr.Markdown("### Ollama URL")
                     chat_ollama_url = gr.Textbox(
                         label="", value=_settings["ollama_base"], show_label=False
@@ -951,6 +1167,19 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
 
                 with gr.Column(scale=3):
                     chat_scope_md = gr.Markdown("")
+                    with gr.Accordion("📊 Knowledge Base Graph", open=False):
+                        graph_status_md = gr.Markdown(
+                            "Select a knowledge base to generate citation maps."
+                        )
+                        with gr.Tabs():
+                            with gr.Tab("KB Citations"):
+                                kb_citation_html = gr.HTML(
+                                    _note_html("Select KB(s) above to populate.")
+                                )
+                            with gr.Tab("KB ↔ LexGraph"):
+                                superposition_html = gr.HTML(
+                                    _note_html("Requires LexGraph data directory.")
+                                )
                     chatbot = gr.Chatbot(
                         label="Legal Assistant",
                         height=540,
@@ -969,8 +1198,19 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                         stop_btn = gr.Button("⏹ Stop", variant="stop",    scale=1,
                                              visible=False)
                     clear_btn = gr.Button("Clear Conversation", size="sm")
-                    with gr.Accordion("🔍 Provisions Considered", open=False):
-                        provenance_html = gr.HTML(_NO_PROVENANCE)
+                    with gr.Accordion(
+                        "🔬 Response Provenance", open=False, visible=_HIDDEN,
+                    ) as provenance_accordion:
+                        with gr.Tabs():
+                            with gr.Tab("Traversed Provisions"):
+                                provenance_html = gr.HTML(_NO_PROVENANCE)
+                            with gr.Tab("Provision Details") as details_tab:
+                                traversal_table = gr.Dataframe(
+                                    headers=_PROVENANCE_COLUMNS,
+                                    value=_provenance_table([]),
+                                    label="Provisions used in this response",
+                                    interactive=False, wrap=True,
+                                )
                         open_in_lexgraph_btn = gr.Button(
                             "Open These Provisions in LexGraph", size="sm",
                         )
@@ -1092,7 +1332,7 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             lambda: header_html(
                 "LexLocal — Legal AI Assistant",
                 "A locally-running legal research assistant powered by Ollama. "
-                "No data leaves your machine.",
+                f"No data leaves your machine. Version {APP_VERSION}.",
             ),
             outputs=[header],
         )
@@ -1125,7 +1365,20 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             outputs=[kb_folder_input],
         )
 
-        def add_kb(name, folder, file_types):
+        modify_kb_dd.change(
+            lambda name: (
+                gr.update(value=kb_usc_title(name) if name else ""),
+                gr.update(value="", visible=False),
+            ),
+            inputs=[modify_kb_dd],
+            outputs=[modify_usc_tb, usc_status],
+        )
+        usc_save_btn.click(
+            on_save_usc_title, inputs=[modify_kb_dd, modify_usc_tb],
+            outputs=[usc_status],
+        )
+
+        def add_kb(name, folder, file_types, usc_title):
             name, folder = name.strip(), folder.strip()
             if not name or not folder:
                 return ("⚠ Both name and folder are required.", *_KB_NOOP)
@@ -1133,17 +1386,24 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                 return (f"⚠ Folder not found: {folder}", *_KB_NOOP)
             if not file_types:
                 return ("⚠ Select at least one file type.", *_KB_NOOP)
+            try:
+                title = parse_usc_title(usc_title)
+            except ValueError as exc:
+                return (f"⚠ {exc}", *_KB_NOOP)
             register_kb(name, folder)
             set_kb_extensions(name, file_types)
+            if title:
+                set_kb_usc_title(name, title)
             return (f"✓ KB '{name}' registered (not yet indexed).", *_kb_refresh())
 
         add_btn.click(
             add_kb,
-            inputs=[kb_name_input, kb_folder_input, file_types_chk],
+            inputs=[kb_name_input, kb_folder_input, file_types_chk, kb_usc_input],
             outputs=[ingest_log, *_KB_OUTPUTS],
         )
 
-        def add_and_ingest(name, folder, embed_model, ollama_base, file_types):
+        def add_and_ingest(name, folder, embed_model, ollama_base, file_types,
+                           usc_title):
             name, folder = name.strip(), folder.strip()
             if not name or not folder:
                 yield ("⚠ Both name and folder are required.", *_KB_NOOP)
@@ -1154,8 +1414,15 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             if not file_types:
                 yield ("⚠ Select at least one file type.", *_KB_NOOP)
                 return
+            try:
+                title = parse_usc_title(usc_title)
+            except ValueError as exc:
+                yield (f"⚠ {exc}", *_KB_NOOP)
+                return
             register_kb(name, folder)
             set_kb_extensions(name, file_types)
+            if title:
+                set_kb_usc_title(name, title)
             yield (f"Registered '{name}'. Starting ingestion…\n", *_KB_NOOP)
 
             log_q: queue.Queue[str | None] = queue.Queue()
@@ -1182,7 +1449,7 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
         ingest_btn.click(
             add_and_ingest,
             inputs=[kb_name_input, kb_folder_input, embed_model_box, ollama_url,
-                    file_types_chk],
+                    file_types_chk, kb_usc_input],
             outputs=[ingest_log, *_KB_OUTPUTS],
         )
 
@@ -1615,10 +1882,12 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
         _btn_running = (gr.update(visible=False), gr.update(visible=True))
         _btn_idle    = (gr.update(visible=True),  gr.update(visible=False))
 
+        _provenance_noop = (gr.update(),) * 5
+
         def chat(user_msg, history, kb_names, chat_model, temperature, ollama_base,
-                 scope, embed_model):
+                 scope, embed_model, neighborhood, provision_ids):
             if not user_msg.strip():
-                yield history, "", *_btn_idle, gr.update(), gr.update(), gr.update()
+                yield history, "", *_btn_idle, *_provenance_noop
                 return
             history = history or []
             # The newest "Send to Chat" research context, if any
@@ -1629,7 +1898,8 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             )
             history.append({"role": "user",     "content": user_msg})
             history.append({"role": "assistant", "content": "_⏳ Thinking…_"})
-            yield history, "", *_btn_running, _NO_PROVENANCE, [], ""
+            yield (history, "", *_btn_running, gr.update(visible=_HIDDEN),
+                   _NO_PROVENANCE, _provenance_table([]), [], "")
             response = ""
             trace = ResearchTrace()
             scope = scope or _NO_SCOPE
@@ -1642,33 +1912,50 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                 ):
                     response += chunk
                     history[-1]["content"] = _warning_block(trace.warnings) + response
-                    yield (history, "", *_btn_running,
-                           gr.update(), gr.update(), gr.update())
+                    yield history, "", *_btn_running, *_provenance_noop
             except Exception as exc:
                 history[-1]["content"] = (
                     _warning_block(trace.warnings) + f"⚠ Error: {exc}"
                 )
             ids = trace.traversal_ids
-            yield history, "", *_btn_idle, _provenance_view(ids), ids, ""
+            # Show the answer before drawing its provenance
+            yield history, "", *_btn_idle, *_provenance_noop
+            try:
+                shown, drawing, table = after_agent_response(
+                    ids, neighborhood, provision_ids)
+            except Exception as exc:
+                shown = gr.update(visible=True if ids else _HIDDEN)
+                drawing = _note_html(f"Could not draw the provenance: {exc}")
+                table = _provenance_table([])
+            yield history, "", *_btn_idle, shown, drawing, table, ids, ""
 
         _chat_inputs  = [msg_input, chatbot, kb_checkboxes,
                          chat_model_dd, temperature_sl, chat_ollama_url,
-                         active_scope, embed_model_box]
+                         active_scope, embed_model_box,
+                         kb_neighborhood, kb_provision_ids]
         _chat_outputs = [chatbot, msg_input, send_btn, stop_btn,
-                         provenance_html, _traversal, open_in_lexgraph_md]
+                         provenance_accordion, provenance_html, traversal_table,
+                         _traversal, open_in_lexgraph_md]
 
         chat_run = send_btn.click(chat, inputs=_chat_inputs, outputs=_chat_outputs)
         submit_run = msg_input.submit(chat, inputs=_chat_inputs, outputs=_chat_outputs)
         stop_btn.click(fn=None, cancels=[chat_run, submit_run])
+        for event in (chat_run.then, submit_run.then, details_tab.select):
+            event(fn=None, js=REDRAW_TABLES_JS)
         clear_btn.click(
-            lambda: ([], "", _NO_PROVENANCE, [], ""),
-            outputs=[chatbot, msg_input, provenance_html, _traversal,
-                     open_in_lexgraph_md],
+            lambda: ([], "", gr.update(visible=_HIDDEN), _NO_PROVENANCE,
+                     _provenance_table([]), [], ""),
+            outputs=[chatbot, msg_input, provenance_accordion, provenance_html,
+                     traversal_table, _traversal, open_in_lexgraph_md],
         )
 
         def open_in_lexgraph_fn(ids):
+            # A scope holds statute and regulation sections, not cases
+            ids = [i for i in ids or [] if not i.startswith("CASE-")]
             if not ids:
-                return "⚠ The last response consulted no graph provisions."
+                return "⚠ The last response consulted no statutes or regulations."
+            held = [n["id"] for n in lookup_provisions(ids, LADYBUG_DIR)]
+            ids = drop_subsections(ids, keep=held)
             try:
                 path = save_scope(
                     ids, 1, PLANS_DIR, "Provisions considered in a LexLocal chat",
@@ -1683,6 +1970,21 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
         open_in_lexgraph_btn.click(
             open_in_lexgraph_fn, inputs=[_traversal], outputs=[open_in_lexgraph_md],
         )
+
+        # ── Knowledge-base citation maps ──────────────────────────────────────
+
+        _graph_io = dict(
+            fn=on_kb_selected,
+            inputs=[kb_checkboxes, hop_slider],
+            outputs=[kb_citation_index, kb_provision_ids, kb_neighborhood,
+                     kb_citation_html, superposition_html, graph_status_md],
+        )
+        kb_checkboxes.change(**_graph_io, trigger_mode="always_last")
+        hop_slider.release(**_graph_io, trigger_mode="always_last")
+        reindex_citations_btn.click(
+            on_reindex_citations, inputs=[kb_checkboxes],
+            outputs=[reindex_citations_status],
+        ).then(**_graph_io)
 
         # ── Research scope ────────────────────────────────────────────────────
 
@@ -1931,8 +2233,12 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             except Exception as exc:
                 return gr.update(), f"⚠ Could not search the graph: {exc}"
             choices = {i: short_label(i) for i in chosen}
+            for item in lookup_provisions(chosen, LADYBUG_DIR):
+                choices[item["id"]] = long_label(
+                    item["id"], item["title"], item["cite"])
             for item in found:
-                choices[item["id"]] = long_label(item["id"], item["title"])
+                choices[item["id"]] = long_label(
+                    item["id"], item["title"], item["cite"])
             if found:
                 message = f"{len(found)} match(es). Pick starting provisions from the list."
             elif (query or "").strip():
@@ -1960,7 +2266,8 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             # Picking a provision as a start brings it back into the selection
             excluded = [i for i in excluded or [] if i not in set(start or [])]
             choices = [
-                (long_label(n["id"], n["title"]), n["id"]) for n in graph["nodes"]
+                (long_label(n["id"], n["title"], n["cite"]), n["id"])
+                for n in graph["nodes"]
             ]
             status = ""
             if graph["omitted"]:

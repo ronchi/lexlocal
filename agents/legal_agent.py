@@ -82,7 +82,7 @@ def _make_tools(
         include its citation in the query (for example "49 CFR 192.611").
         """
         from graph.citations import extract_citations, known_cfr_parts, provision_id
-        from graph.query import scope_to_lancedb_filter
+        from graph.query import scope_text_sections, scope_to_lancedb_filter
         from rag.retrieval import fetch_provisions, retrieve_with_scope
 
         # Provisions cited by number are looked up directly, within any scope
@@ -95,6 +95,7 @@ def _make_tools(
             try:
                 allowed = set(
                     scope_to_lancedb_filter(scope_ids, scope_hops, LADYBUG_DIR))
+                allowed.update(scope_text_sections(list(allowed), LADYBUG_DIR))
             except Exception:
                 allowed = set(scope_ids)
             outside = [i for i in cited if i not in allowed]
@@ -110,7 +111,7 @@ def _make_tools(
         )
         if exact:
             text = f"{exact}\n\n{text}"
-        trace.record_traversal([*found, *sorted(used)])
+        trace.record_traversal([*found, *used])
         if warning:
             trace.warn(warning)
             text = f"Note: {warning}\n\n{text}"
@@ -187,7 +188,14 @@ def _make_tools(
 
 def _scope_note(scope_ids: list[str]) -> str:
     from graph.citations import cite_for
-    listed = "; ".join(cite_for(i) for i in scope_ids[:_MAX_SCOPE_LISTED])
+    from graph.query import get_provisions
+    shown = scope_ids[:_MAX_SCOPE_LISTED]
+    try:
+        # The graph knows how a subsection's citation is written
+        cites = {p["id"]: p["cite"] for p in get_provisions(shown, LADYBUG_DIR)}
+    except Exception:
+        cites = {}
+    listed = "; ".join(cites.get(i) or cite_for(i) for i in shown)
     if len(scope_ids) > _MAX_SCOPE_LISTED:
         listed += f"; and {len(scope_ids) - _MAX_SCOPE_LISTED} more"
     return (

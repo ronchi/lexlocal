@@ -109,6 +109,8 @@ def _title(graph: dict, scope: list[str], note: str = "") -> str:
         f"**{len(graph['nodes'])}** provision(s) shown (limit {MAX_VIEW_NODES}) · "
         f"**{len(shown & set(scope))}** of them in scope, drawn in red."
     )
+    if any(e["label"] == "CONTAINS" for e in graph["edges"]):
+        text += " Dashed lines join a provision to its subsections."
     return f"{note}\n\n{text}" if note else text
 
 
@@ -327,7 +329,9 @@ def build_ui() -> gr.Blocks:
             if not node_id:
                 return graph, gr.update(), _title(graph, scope, "⚠ Enter a provision ID.")
             try:
-                found = get_neighbors([node_id], LADYBUG_DIR, hops=max(int(hops), 1))
+                # Expanding also opens the subsections and shows what it is part of
+                found = get_neighbors(
+                    [node_id], LADYBUG_DIR, hops=max(int(hops), 1), parts=True)
                 if not found["nodes"]:
                     return graph, gr.update(), _title(
                         graph, scope, f"⚠ `{node_id}` is not in the graph.")
