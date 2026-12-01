@@ -4,6 +4,8 @@ import json
 import re
 from pathlib import Path
 
+APP_VERSION = "1.3"
+
 APP_DIR = Path(__file__).parent
 DATA_DIR = APP_DIR / "data"
 DATA_DIR.mkdir(exist_ok=True)
@@ -68,8 +70,45 @@ def save_registry(registry: dict) -> None:
 
 def register_kb(name: str, folder: str) -> None:
     registry = load_registry()
-    registry[name] = {"folder": folder, "indexed": False, "doc_count": 0}
+    entry = {"folder": folder, "indexed": False, "doc_count": 0}
+    if title := registry.get(name, {}).get("usc_title"):
+        entry["usc_title"] = title
+    registry[name] = entry
     save_registry(registry)
+
+
+def parse_usc_title(value) -> str:
+    """
+    A U.S. Code title as typed ("35", "5a" for an appendix), or "" for none.
+    Raises ValueError for anything else.
+    """
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    m = re.fullmatch(r"0*([1-9]\d?)(a?)", text)
+    if not m or int(m.group(1)) > 54:
+        raise ValueError(
+            f"'{value}' is not a U.S. Code title. Enter a number from 1 to 54.")
+    return m.group(1) + m.group(2)
+
+
+def kb_usc_title(name: str) -> str:
+    """The title given to "§§" lists in a KB that name none, or ""."""
+    return load_registry().get(name, {}).get("usc_title", "")
+
+
+def set_kb_usc_title(name: str, value) -> str:
+    """Save a KB's default U.S.C. title (blank removes it) and return it."""
+    title = parse_usc_title(value)
+    registry = load_registry()
+    if name not in registry:
+        raise KeyError(f"KB '{name}' not found in registry.")
+    if title:
+        registry[name]["usc_title"] = title
+    else:
+        registry[name].pop("usc_title", None)
+    save_registry(registry)
+    return title
 
 
 def set_kb_extensions(name: str, extensions: list[str]) -> None:

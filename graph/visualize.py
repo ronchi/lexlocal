@@ -6,9 +6,14 @@ the internet.  gr.HTML does not run scripts, so the page is put in an iframe.
 """
 
 import html
+import json
+import math
 import re
 
 from pyvis.network import Network
+
+# The most provisions any one drawing shows
+MAX_VIEW_NODES = 200
 
 SOURCE_COLORS = {
     "USC": "#4A90D9",
@@ -42,12 +47,14 @@ _CLICK_SCRIPT = """
  font:12px monospace;user-select:all"></div>
 <script>
 // Hold the drawing still once it has settled, so provisions can be clicked
-function lxSettle() { network.setOptions({ physics: false }); network.fit(); }
+// window.lxFocus, when set, lists the nodes the first view should show
+function lxFit() { network.fit(window.lxFocus ? { nodes: window.lxFocus } : {}); }
+function lxSettle() { network.setOptions({ physics: false }); lxFit(); }
 network.once("stabilizationIterationsDone", function () { setTimeout(lxSettle, 500); });
 setTimeout(lxSettle, 4000);
 // A drawing made inside a closed panel has no size until the panel opens
 window.addEventListener("resize", function () {
-  network.redraw(); network.fit();
+  network.redraw(); lxFit();
 });
 network.on("click", function (event) {
   if (!event.nodes.length) return;
@@ -98,15 +105,37 @@ def build_page(graph: dict, highlight_ids: set[str], height: str, title: str = "
         if key in seen or edge["from"] not in shown or edge["to"] not in shown:
             continue
         seen.add(key)
-        net.add_edge(edge["from"], edge["to"], label=edge.get("label", ""), arrows="to")
+        if edge.get("label") == "CONTAINS":  # a subsection, not a citation
+            net.add_edge(
+                edge["from"], edge["to"], title="contains", dashes=True,
+                color="#bbbbbb", arrows="",
+            )
+        else:
+            net.add_edge(
+                edge["from"], edge["to"], label=edge.get("label", ""), arrows="to")
 
-    page = _EXTERNAL_RE.sub("", net.generate_html(notebook=False))
+    page = _finish_page(net)
     if title:
         page = page.replace(
             "<body>",
             f"<body><h3 style='font-family:sans-serif;margin:8px'>{html.escape(title)}</h3>",
         )
+    return page
+
+
+def _finish_page(net: Network) -> str:
+    """The network's page with nothing external and with click-to-copy ids."""
+    page = _EXTERNAL_RE.sub("", net.generate_html(notebook=False))
     return page.replace("</body>", _CLICK_SCRIPT + "</body>")
+
+
+def _iframe(page: str, frame_height: int, label: str) -> str:
+    return (
+        f'<iframe title="{html.escape(label)}" sandbox="allow-scripts" '
+        f'allow="clipboard-write" style="width:100%;height:{frame_height}px;'
+        f'border:1px solid #d1d5db;border-radius:8px;background:#fff" '
+        f'srcdoc="{html.escape(page, quote=True)}"></iframe>'
+    )
 
 
 def render_graph_html(
@@ -121,9 +150,242 @@ def render_graph_html(
                 "Run a search to populate the graph.</p>")
     page = build_page(graph, highlight_ids or set(), height, title)
     frame_height = int(re.sub(r"\D", "", height) or 520) + (80 if title else 40)
-    return (
-        f'<iframe title="Legal provision graph" sandbox="allow-scripts" '
-        f'allow="clipboard-write" style="width:100%;height:{frame_height}px;'
-        f'border:1px solid #d1d5db;border-radius:8px;background:#fff" '
-        f'srcdoc="{html.escape(page, quote=True)}"></iframe>'
+    return _iframe(page, frame_height, "Legal provision graph")
+
+
+# ── Knowledge-base citation maps and response provenance ──────────────────────
+
+# One palette across the three drawings
+COLORS = {
+    "kb_found":    "#2E86C1",  # blue: knowledge-base provision (found in the graph)
+    "neighbor_in": "#E67E22",  # orange: in the graph but not in the KB (a gap)
+    "traversed":   "#E74C3C",  # red: consulted for the response
+    "context":     "#555555",  # grey: graph neighbour shown for context
+}
+# Citation map colours, by kind of authority
+KIND_COLORS = {"USC": "#4A90D9", "CFR": "#E67E22", "CASE": "#27AE60"}
+SOURCE_SHAPE = {"USC": "diamond", "CFR": "square", "CASE": "dot"}
+_SHAPE_NAMES = "◆ U.S.C.   ■ C.F.R.   ● case or other"
+
+_DARK = "#1a1a2e"
+_GRID_STEP = (270, 80)
+_GRID_FONT = {"size": 22, "color": "#ffffff"}
+
+
+def _kind(node_id: str) -> str:
+    return node_id.split("-")[0] if "-" in node_id else "UNK"
+
+
+def _dark_network(height: str, physics: dict) -> Network:
+    net = Network(
+        height=height, width="100%", bgcolor=_DARK, font_color="white",
+        notebook=False, cdn_resources="in_line",
+    )
+    net.set_options(json.dumps({
+        "physics": physics,
+        "nodes": {"font": {"size": 11, "color": "#ffffff"}},
+        "edges": {
+            "arrows": {"to": {"enabled": True, "scaleFactor": 0.4}},
+            "font": {"size": 9, "color": "#aaaaaa", "strokeWidth": 0},
+        },
+        "interaction": {"hover": True, "tooltipDelay": 200},
+    }))
+    return net
+
+
+def _grid(position: int, total: int) -> dict:
+    """A fixed place for a node drawn without physics, filling rows left to right."""
+    columns = max(1, math.ceil(math.sqrt(total * 0.5)))
+    return {
+        "x": (position % columns) * _GRID_STEP[0],
+        "y": (position // columns) * _GRID_STEP[1],
+    }
+
+
+def _edge_style(rel: str) -> dict:
+    """Dashed and unpointed where a section contains a subsection."""
+    if rel == "CONTAINS":
+        return {"title": rel, "color": "#555555", "dashes": True, "arrows": ""}
+    return {"title": rel, "color": "#777777"}
+
+
+def _message(text: str) -> str:
+    return f"<p style='color:#888;padding:1em'>{html.escape(text)}</p>"
+
+
+def _wrap_html(
+    net: Network, title: str, legend: str = "", focus: list[str] | None = None,
+) -> str:
+    """A title bar above the drawing, which is put in an iframe for gr.HTML()."""
+    header = (
+        '<div style="background:#0d0d1a;color:#ccc;font-size:11px;'
+        'padding:4px 8px;font-family:monospace;white-space:pre-wrap">'
+        f"{html.escape(title)}"
+        + (f"<br>{html.escape(legend)}" if legend else "")
+        + "</div>"
+    )
+    frame_height = int(re.sub(r"\D", "", str(net.height)) or 420) + 40
+    page = _finish_page(net)
+    if focus:
+        ids = json.dumps(focus).replace("<", "\\u003c")
+        page = page.replace(
+            "</body>", f"<script>window.lxFocus = {ids};</script></body>")
+    return header + _iframe(page, frame_height, title)
+
+
+def render_kb_citation_map(
+    provision_ids: list[str], kb_names: list[str], height: str = "420px",
+) -> str:
+    """
+    Every provision cited in the selected knowledge bases, coloured by kind.
+    Needs no legal graph, so it draws no links.  *provision_ids* should be in
+    order of importance: the first 200 are drawn.
+    """
+    if not provision_ids:
+        return _message(
+            "No citations found in the selected knowledge base(s). Try "
+            "Re-index Citations."
+        )
+    shown = list(dict.fromkeys(provision_ids))
+    total, shown = len(shown), shown[:MAX_VIEW_NODES]
+    # Group by kind so that the drawing reads as three blocks
+    order = {kind: i for i, kind in enumerate(KIND_COLORS)}
+    shown.sort(key=lambda pid: order.get(_kind(pid), len(order)))
+
+    net = _dark_network(height, {"enabled": False})
+    for position, pid in enumerate(shown):
+        kind = _kind(pid)
+        net.add_node(
+            pid, label=pid, color=KIND_COLORS.get(kind, "#888888"),
+            shape=SOURCE_SHAPE.get(kind, "dot"), size=16, font=_GRID_FONT,
+            title=_plain(f"{pid}\nSource: {kind}"), **_grid(position, len(shown)),
+        )
+
+    title = f"KB Citation Map — {', '.join(kb_names)}"
+    if total > len(shown):
+        title += f" (showing the {len(shown)} most cited of {total:,})"
+    return _wrap_html(
+        net, title,
+        "Blue ◆ U.S.C.   Orange ■ C.F.R.   Green ● case   (scroll to zoom)",
+    )
+
+
+def render_superposition(
+    seed_nodes: list[dict],
+    neighbor_nodes: list[dict],
+    edges: list[dict],
+    kb_names: list[str],
+    hops: int,
+    truncated: bool,
+    height: str = "520px",
+) -> str:
+    """
+    The knowledge base laid over the legal graph.  Blue provisions are in the
+    knowledge base; orange ones are linked to them but are not (possible gaps).
+    """
+    if not seed_nodes and not neighbor_nodes:
+        return _message(
+            "No matching provisions found in LexGraph for the selected knowledge "
+            "base citations."
+        )
+    net = _dark_network(height, {
+        "barnesHut": {"gravitationalConstant": -3000},
+        "stabilization": {"iterations": 150},
+    })
+    drawn: set[str] = set()
+    for nodes, colour, size, note in (
+        (seed_nodes, COLORS["kb_found"], 16, "✓ In your KB"),
+        (neighbor_nodes, COLORS["neighbor_in"], 12, "⚠ Not in your KB"),
+    ):
+        for n in nodes:
+            if n["id"] in drawn or len(drawn) >= MAX_VIEW_NODES:
+                continue
+            label = n.get("cite") or n["id"]
+            net.add_node(
+                n["id"], label=_plain(label), color=colour, size=size,
+                shape=SOURCE_SHAPE.get(n.get("source"), "dot"),
+                title=_plain(f"{label}\n{n.get('title', '')}\n{note}\nID: {n['id']}"),
+            )
+            drawn.add(n["id"])
+    for e in edges:
+        if e["src"] in drawn and e["dst"] in drawn:
+            net.add_edge(e["src"], e["dst"], **_edge_style(e.get("rel", "")))
+
+    title = f"KB ↔ LexGraph ({hops}-hop) — {', '.join(kb_names)}"
+    if truncated:
+        title += " — node cap reached: reduce hops or narrow the KB selection"
+    return _wrap_html(
+        net, title,
+        "Blue = in your KB and in LexGraph   Orange = in LexGraph, not in your KB   "
+        + _SHAPE_NAMES,
+    )
+
+
+def render_provenance_map(
+    traversed_ids: list[str],
+    all_seed_ids: list[str],
+    neighbor_nodes: list[dict],
+    edges: list[dict],
+    height: str = "420px",
+) -> str:
+    """
+    The provisions consulted for a response (red), against the rest of the
+    knowledge base (blue) and nearby graph provisions (grey).
+    """
+    if not traversed_ids:
+        return _message("No provenance data — run a prompt first.")
+
+    traversed = list(dict.fromkeys(traversed_ids))
+    used = set(traversed)
+    # (id, label, colour, size, note), most important first
+    wanted = [
+        (pid, pid, COLORS["traversed"], 18, "Consulted for this response")
+        for pid in traversed
+    ]
+    wanted += [
+        (pid, pid, COLORS["kb_found"], 10, "In KB, not used")
+        for pid in all_seed_ids if pid not in used
+    ]
+    in_kb = set(all_seed_ids)
+    wanted += [
+        (n["id"], n.get("cite") or n["id"], COLORS["context"], 8, "LexGraph context")
+        for n in neighbor_nodes if n["id"] not in used and n["id"] not in in_kb
+    ]
+    shown = wanted[:MAX_VIEW_NODES]
+
+    # The consulted provisions form a block of their own above the rest, so
+    # that the first view can be close enough to read them
+    consulted = min(len(traversed), len(shown))
+    places = [_grid(i, consulted) for i in range(consulted)]
+    below = max(p["y"] for p in places) + 3 * _GRID_STEP[1]
+    for i in range(len(shown) - consulted):
+        place = _grid(i, len(shown) - consulted)
+        places.append({"x": place["x"], "y": place["y"] + below})
+
+    net = _dark_network(height, {"enabled": False})
+    drawn: set[str] = set()
+    for (pid, label, colour, size, note), place in zip(shown, places):
+        net.add_node(
+            pid, label=_plain(label), color=colour, size=size, font=_GRID_FONT,
+            shape=SOURCE_SHAPE.get(_kind(pid), "dot"),
+            title=_plain(f"{pid}\n{note}"), **place,
+        )
+        drawn.add(pid)
+    seen: set[tuple[str, str]] = set()
+    for e in edges:
+        src, dst = e["src"], e["dst"]
+        if src in drawn and dst in drawn and (src, dst) not in seen:
+            seen.add((src, dst))
+            style = _edge_style(e.get("rel", ""))
+            style["color"] = "#E74C3C" if src in used and dst in used else "#444444"
+            net.add_edge(src, dst, **style)
+
+    title = "Response Provenance — provisions consulted for this answer"
+    if len(traversed) > MAX_VIEW_NODES:
+        title += f" (showing {MAX_VIEW_NODES} of {len(traversed):,})"
+    return _wrap_html(
+        net, title,
+        "Red = consulted   Blue = in KB, not used   Grey = LexGraph context   "
+        + _SHAPE_NAMES + "   (scroll to zoom out)",
+        focus=traversed[:consulted],
     )

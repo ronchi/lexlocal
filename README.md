@@ -1,5 +1,7 @@
 # ⚖️ LexLocal
 
+**Version 1.3**
+
 **A private, AI-powered legal research and document drafting assistant for solo attorneys, small firms, and pro-bono practitioners.**
 
 LexLocal runs entirely on your own computer or office server. Your clients' confidential documents are never uploaded to the internet, never stored on a third-party server, and never processed by a commercial AI cloud service. Everything — the AI models, the document index, the search engine — runs locally on your own hardware.
@@ -51,6 +53,8 @@ LexLocal gives attorneys a private research assistant that can:
 - A second application for loading and browsing the statute and regulation graph: `uv run lexgraph/app.py`, then open **http://localhost:7861**.
 - Load United States Code titles and CFR parts (with a one-click PHMSA preset for 49 CFR 191–199).
 - Search by citation or keyword, expand a provision's links, and tick the provisions that make up a **research scope**. Export it as a file for LexLocal.
+- The graph holds each section **and each of its subsections**, at every level, under ids such as `USC-35-102` and `USC-35-102-b-1`. A citation to a subsection links to both the section and the subsection. Search for `35 U.S.C. 102(b)(1)` to find one, and use **Expand Node** to open the subsections below a provision. Dashed lines in a drawing join a provision to its subsections; following them does not count as a hop.
+- Sources loaded before subsections were added hold whole sections only. **Load them again** to add the subsections.
 - The graph holds **citations, headings and links only, never statutory text**. LexGraph saves each download's XML in `data/legal_sources/`. For the assistant to read the law, add that folder as a knowledge base in LexLocal with the **Statute XML** file type.
 - Keyword search looks at citations, headings and defined terms, not the body of a section.
 - LexGraph writes the graph; LexLocal only reads it. They share `data/ladybug_graph/`, so both can run at once.
@@ -58,13 +62,27 @@ LexLocal gives attorneys a private research assistant that can:
 ### ⚖ Research Scope
 - On the **Knowledge Bases** tab, open **Research Scope** and load a file exported by LexGraph, or pick provisions on the **Graph Explorer** tab.
 - Retrieval keeps only passages that are the text of, or cite, a provision in the scope or one it links to (1–3 hops). Your own documents are included only where a passage cites such a provision.
+- A scope may name a subsection. Documents then match if they cite it or anything below it. Statute text is stored by whole section, so the passages of the section that contains it are included too, as a whole.
 - When the assistant's knowledge-base search cites a provision (for example `49 C.F.R. § 192.611`), its text is looked up directly in your knowledge bases. With a scope active, only provisions within the scope are looked up this way, and a warning says if one falls outside it.
 - **A scope is not a hard limit.** If fewer than half the usual number of passages match, LexLocal searches everything and shows a warning above the answer. A legal graph search that finds nothing in the scope widens the same way. The model may also draw on its general training, so check its citations.
-- Knowledge bases indexed by an earlier version need **Force full re-index** before a scope can match them.
-- After each chat answer, **Provisions Considered** draws the provisions consulted and can save them as a scope file for LexGraph.
+- Knowledge bases indexed by an earlier version need **Re-index Citations** (Chat tab) before a scope can match them.
+
+### 📊 Citation Maps and Response Provenance
+- Each chunk is tagged with the cases, statutes and regulations it cites, using [eyecite](https://github.com/freelawproject/eyecite) together with LexLocal's own statute and regulation patterns. A cited subsection is tagged as written (`USC-35-102-a`) and as its whole section (`USC-35-102`). The legal graph holds both.
+- **Re-index Citations** on the Chat tab tags knowledge bases that are already indexed, without re-embedding. A large knowledge base takes a minute or two. LanceDB keeps the previous version of each table, so expect its folder to grow.
+- Open **Knowledge Base Graph** on the Chat tab after selecting knowledge bases:
+  - **KB Citations** shows what the selection cites. It does not need LexGraph.
+  - **KB ↔ LexGraph** shows which of those provisions LexGraph holds (blue) and which linked provisions the selection lacks (orange), 1–3 links out. Only whole sections and incorporated standards are shown in orange.
+- After a chat answer, **Response Provenance** shows in red the provisions that the retrieved passages are the text of or cite, plus any found by searching the legal graph. It lists them in a table and can save the statutes and regulations as a scope file for LexGraph. "Consulted" does not mean the answer relied on each one.
+- A drawing shows at most 200 provisions: the most cited first.
+- **Limits of subsection reading.** C.F.R. subsections are inferred from paragraph numbering, because eCFR does not mark them; irregular numbering (examples, question-and-answer sections, definition lists) is left under the section or the nearest subsection read. References such as "paragraph (b) of this section" in regulations are not linked. Where a subsection would be written like a hyphenated section number (42 U.S.C. § 300g(1) and § 300g-1), the id belongs to the section.
+- Every section in a list is tagged: "35 U.S.C. §§ 102, 103, and 112" gives three tags, as does "sections 102, 103, and 112 of title 35". A "§§" list with no title of its own takes the U.S.C. title named shortly before it in the same passage. If none is named, it takes the knowledge base's **Default U.S.C. Title** (for example 35 for patent files), and is not tagged if the knowledge base has none. In a range such as "§§ 102–105", only the two ends are tagged. After a change to these rules, use **Re-index Citations** on existing knowledge bases and reload sources in LexGraph.
+- Set the default when adding a knowledge base, or later under **Modify a Knowledge Base** → **Save & Re-tag**. It applies only to "§§", not to a single "§" or the word "sections". Lists marked as another body of law (a state code, the MPEP, an Act, "this Agreement") are left alone, but one that gives no such sign, such as a contract's own "§§ 3 and 4", will be tagged. Set a default only where the documents mostly cite that title.
+- Citations are found automatically and some will be missed or misread. An orange provision is a lead to check, not proof of a gap.
 
 ### 🕸 Graph Explorer
 - Draws loaded provisions and how they cite and incorporate one another, starting from one or more provisions you choose.
+- Links lead to whole sections. To draw from a subsection, search for it and choose it as a starting provision.
 - Narrow the view by source, by the number of links out from the start (1–4), and by unticking individual provisions. A diagram shows at most 60, nearest first.
 - **Use as Research Scope** makes the ticked provisions the current scope.
 
@@ -118,6 +136,7 @@ LexLocal gives attorneys a private research assistant that can:
 | [LangChain / LangGraph](https://langchain.com) | Agent orchestration and tool use |
 | [Gradio](https://gradio.app) | Web UI |
 | [LadybugDB](https://ladybugdb.com) | Embedded graph database for the legal knowledge graph |
+| [eyecite](https://github.com/freelawproject/eyecite) | Legal citation extraction |
 | [pdfplumber](https://github.com/jsvine/pdfplumber) | Footnote-aware PDF extraction |
 | [PyMuPDF](https://pymupdf.readthedocs.io) | Fast native-text PDF extraction |
 | [Docling](https://github.com/DS4SD/docling) + [EasyOCR](https://github.com/JaidedAI/EasyOCR) | OCR fallback for scanned documents |

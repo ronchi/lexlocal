@@ -17,7 +17,13 @@ from lxml import etree
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from config import LEGAL_SOURCES_DIR
-from graph.citations import PHMSA_PARTS, normalise, provision_id  # noqa: F401
+from graph.cfr_outline import (
+    ITALIC_END, ITALIC_START, Outline, leading_markers, run_on_marker,
+)
+from graph.citations import (  # noqa: F401
+    PHMSA_PARTS, normalise, provision_id, subsection_citations, subsection_cite,
+    with_subsections,
+)
 from graph.store import record_source, store_provisions
 
 API = "https://www.ecfr.gov/api/versioner/v1"
@@ -76,8 +82,78 @@ def _text(element) -> str:
     return " ".join("".join(element.itertext()).split())
 
 
+def _marked_text(element) -> str:
+    """The element's text with its italic runs marked, for reading its markers."""
+    out = [element.text or ""]
+    for child in element:
+        inner = "".join(child.itertext()) if isinstance(child.tag, str) else ""
+        if child.tag == "I" or (child.tag == "E" and child.get("T") in ("03", "04")):
+            inner = f"{ITALIC_START}{inner}{ITALIC_END}"
+        out.append(inner + (child.tail or ""))
+    return " ".join("".join(out).split())
+
+
+def _subsections(section, title: int, part: int, number: str) -> list[dict]:
+    """
+    One dict for every subsection of a section, at every level, with the
+    citations made in its own paragraph.
+    """
+    paragraphs = [
+        _marked_text(e) for e in section.iterchildren()
+        if e.tag in ("P", "PSPACE")
+    ]
+    markers = [leading_markers(p) for p in paragraphs]
+    for index in range(len(paragraphs) - 1):
+        if markers[index] and markers[index + 1]:
+            item = run_on_marker(paragraphs[index], markers[index + 1][0][0])
+            if item and item[0] not in (m[0] for m in markers[index]):
+                markers[index].append(item)
+    section_id = provision_id("cfr", title, f"{part}.{number}")
+    outline = Outline()
+    found: dict[str, dict] = {}
+
+    for index, paragraph in enumerate(paragraphs):
+        if not markers[index]:
+            outline.unmarked(paragraph)
+            continue
+        deepest = None
+        for place, (value, italic, range_end, heading) in enumerate(markers[index]):
+            # The next marker in the section helps tell letters from numerals
+            later = markers[index][place + 1:] or next(
+                (m for m in markers[index + 1:] if m), [])
+            levels = outline.add(
+                value, italic, range_end, later[0][0] if later else "",
+                more=place + 1 < len(markers[index]))
+            if not levels:
+                break
+            node_id = with_subsections(section_id, levels)
+            if node_id not in found:
+                shown = subsection_cite(f"{part}.{number}", levels)
+                found[node_id] = {
+                    "id": node_id,
+                    "parent": with_subsections(section_id, levels[:-1]),
+                    "cite": f"{title} C.F.R. § {shown}",
+                    "section": shown,
+                    "title": heading,
+                    "refs": [],
+                }
+            deepest = found[node_id]
+        if deepest is not None:
+            text = paragraph.replace(ITALIC_START, "").replace(ITALIC_END, "")
+            cited = subsection_citations(
+                text, default_cfr_title=title, part_references=True)
+            deepest["refs"] = list(dict.fromkeys([
+                *deepest["refs"],
+                *(i for _, full, whole in cited for i in (whole, full)),
+            ]))
+    return list(found.values())
+
+
 def parse_part(xml_bytes: bytes, title: int, part: int) -> list[dict]:
-    """Return provision dicts for every section in one part's XML."""
+    """
+    Return provision dicts for every section in one part's XML.  Each section's
+    "subsections" lists its subdivisions.
+    """
     parser = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=True)
     root = etree.fromstring(xml_bytes, parser)
     sections = [
@@ -101,6 +177,9 @@ def parse_part(xml_bytes: bytes, title: int, part: int) -> list[dict]:
         if not m:
             continue
         number = m.group(1)
+        # "301.6103(a)-1" is filed under its leading number, so its paragraphs
+        # cannot be given ids of their own
+        compound = number_text[m.end(): m.end() + 1] == "("
 
         paragraphs: list[str] = []
         definitions: list[tuple[str, str]] = []
@@ -145,6 +224,8 @@ def parse_part(xml_bytes: bytes, title: int, part: int) -> list[dict]:
             "type": "cfr",
             "definitions": definitions,
             "standards": list(dict.fromkeys(standards)),
+            "subsections": [] if compound
+            else _subsections(section, title, part, number),
         })
     return provisions
 
