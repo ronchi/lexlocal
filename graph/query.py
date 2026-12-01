@@ -143,6 +143,36 @@ def get_provisions(provision_ids: list[str], db_path: str) -> list[dict]:
     return [found[i] for i in dict.fromkeys(provision_ids) if i in found]
 
 
+def resolve_provisions(text: str, db_path: str) -> tuple[list[str], list[str]]:
+    """
+    The provisions in the graph that *text* names, by id ("CFR-49-192-611") or by
+    citation ("49 CFR 192.611(a)").  Returns (ids, citations asked for that the
+    graph lacks).  A missing subsection gives its section instead.  Both lists are
+    empty when the text names no provision, as keywords do not.
+    """
+    text = (text or "").strip()
+    if not text:
+        return [], []
+    if get_provisions([text], db_path):
+        return [text], []
+    cited = list(dict.fromkeys(
+        (full, section) for _, full, section in subsection_citations(
+            text, known_parts=known_cfr_parts(), whole_parts=False)
+    ))
+    held = {p["id"] for p in get_provisions(
+        [i for pair in cited for i in pair], db_path)}
+    ids: dict[str, None] = {}
+    missing: list[str] = []
+    for full, section in cited:
+        if full in held:
+            ids[full] = None
+        else:
+            missing.append(full)
+            if section in held:
+                ids[section] = None
+    return list(ids), missing
+
+
 def get_neighbors(
     provision_ids: list[str],
     db_path: str,

@@ -21,7 +21,10 @@ import pandas as pd
 
 from config import LADYBUG_DIR, LEGAL_SOURCES_DIR, PLANS_DIR, load_graph_registry
 from graph.citations import PHMSA_PARTS
-from graph.query import MAX_VIEW_NODES, get_neighbors, get_provisions, search_provisions
+from graph.query import (
+    MAX_VIEW_NODES, get_neighbors, get_provisions, resolve_provisions,
+    search_provisions,
+)
 from graph.scope import ScopeError, load_scope, save_scope
 from graph.store import delete_source, set_aside_old_registry
 from graph.visualize import render_graph_html
@@ -217,7 +220,8 @@ def build_ui() -> gr.Blocks:
                 with gr.Row():
                     expand_node_tb = gr.Textbox(
                         show_label=False, scale=4,
-                        placeholder="Provision ID to expand (click a node to copy its ID)",
+                        placeholder="Expand a citation or ID, e.g. 49 CFR 192.611 "
+                        "(search keywords on the left)",
                     )
                     expand_btn = gr.Button("Expand Node", scale=1)
                     clear_graph_btn = gr.Button("✕ Clear Graph View", scale=1)
@@ -324,22 +328,34 @@ def build_ui() -> gr.Blocks:
                 fn=None, js=REDRAW_TABLES_JS,
             )
 
-        def expand_fn(node_id, hops, graph, scope):
-            node_id = (node_id or "").strip()
-            if not node_id:
-                return graph, gr.update(), _title(graph, scope, "⚠ Enter a provision ID.")
+        def expand_fn(entry, hops, graph, scope):
+            entry = (entry or "").strip()
+
+            def unchanged(message):
+                return graph, gr.update(), _title(graph, scope, message)
+
+            if not entry:
+                return unchanged("⚠ Enter a citation or provision ID.")
             try:
+                ids, missing = resolve_provisions(entry, LADYBUG_DIR)
+                if not ids:
+                    if missing:
+                        return unchanged(
+                            f"⚠ Not in the graph: `{', '.join(missing)}`. "
+                            "Load its source first.")
+                    return unchanged(
+                        f"⚠ `{entry}` is not a citation or provision ID. To find "
+                        "provisions by keyword, use **Search & Filter** on the left.")
                 # Expanding also opens the subsections and shows what it is part of
                 found = get_neighbors(
-                    [node_id], LADYBUG_DIR, hops=max(int(hops), 1), parts=True)
-                if not found["nodes"]:
-                    return graph, gr.update(), _title(
-                        graph, scope, f"⚠ `{node_id}` is not in the graph.")
+                    ids, LADYBUG_DIR, hops=max(int(hops), 1), parts=True)
                 merged, omitted = merge_graph(graph, found)
                 merged = _with_links(merged)
             except Exception as exc:
-                return graph, gr.update(), _title(graph, scope, f"⚠ Expand failed: {exc}")
-            note = f"Expanded `{node_id}`."
+                return unchanged(f"⚠ Expand failed: {exc}")
+            note = f"Expanded `{', '.join(ids)}`."
+            if missing:
+                note += f" Not in the graph: `{', '.join(missing)}`."
             if omitted:
                 note += f" {omitted} provision(s) did not fit."
             return merged, _draw(merged, scope), _title(merged, scope, note)

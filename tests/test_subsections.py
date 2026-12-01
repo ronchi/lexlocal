@@ -10,8 +10,8 @@ from graph.cfr_ingestion import parse_part
 from graph.explore import neighbourhood
 from graph.lexlocal_query import get_neighborhood
 from graph.query import (
-    get_neighbors, get_provisions, scope_text_sections, scope_to_lancedb_filter,
-    search_provisions,
+    get_neighbors, get_provisions, resolve_provisions, scope_text_sections,
+    scope_to_lancedb_filter, search_provisions,
 )
 from graph.store import delete_source, store_provisions
 from graph.usc_ingestion import parse_uslm, same_title_references
@@ -172,6 +172,21 @@ class Graph(unittest.TestCase):
         found = search_provisions("99 U.S.C. 1(b)(1)", self.db)
         self.assertEqual(
             [p["id"] for p in found[:2]], ["USC-99-1-b-1", "USC-99-1"])
+
+    def test_expand_accepts_ids_and_citations(self):
+        def resolve(text):
+            return resolve_provisions(text, self.db)
+
+        self.assertEqual(resolve(" USC-99-1-b "), (["USC-99-1-b"], []))
+        self.assertEqual(resolve("99 U.S.C. § 1(b)(1)"), (["USC-99-1-b-1"], []))
+        self.assertEqual(
+            resolve("99 USC 1, 2"), (["USC-99-1", "USC-99-2"], []))
+        # A missing subsection gives its section; a missing section is reported
+        self.assertEqual(
+            resolve("99 U.S.C. 1(z)"), (["USC-99-1"], ["USC-99-1-z"]))
+        self.assertEqual(resolve("99 U.S.C. 77"), ([], ["USC-99-77"]))
+        for text in ("underground", "USC-99", ""):
+            self.assertEqual(resolve(text), ([], []))
 
     def test_gaps_and_explorer_neighbours_are_sections(self):
         overlay = get_neighborhood(["USC-99-1"], self.db, hops=1)
