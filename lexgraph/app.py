@@ -110,7 +110,8 @@ def _title(graph: dict, scope: list[str], note: str = "") -> str:
     shown = {n["id"] for n in graph["nodes"]}
     text = (
         f"**{len(graph['nodes'])}** provision(s) shown (limit {MAX_VIEW_NODES}) · "
-        f"**{len(shown & set(scope))}** of them in scope, drawn in red."
+        f"**{len(shown & set(scope))}** of them in scope, drawn in red. "
+        "Double-click a node to open its official page."
     )
     if any(e["label"] == "CONTAINS" for e in graph["edges"]):
         text += " Dashed lines join a provision to its subsections."

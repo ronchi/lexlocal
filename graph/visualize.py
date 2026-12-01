@@ -12,6 +12,8 @@ import re
 
 from pyvis.network import Network
 
+from graph.citations import case_url, current_url
+
 # The most provisions any one drawing shows
 MAX_VIEW_NODES = 200
 
@@ -71,6 +73,26 @@ network.on("click", function (event) {
 """
 
 
+# Double-clicking a node opens the official page for it in a new browser tab
+_OPEN_SCRIPT = """
+<script>
+network.on("doubleClick", function (event) {
+  if (!event.nodes.length) return;
+  var url = window.lxUrls[String(event.nodes[0])];
+  if (url) { window.open(url, "_blank", "noopener,noreferrer"); return; }
+  var box = document.getElementById("lx-id");
+  box.textContent = String(event.nodes[0]) + " (no link for this provision)";
+  box.style.display = "block";
+});
+</script>
+"""
+
+
+def _script_json(value) -> str:
+    """A value that can be written inside a <script> element."""
+    return json.dumps(value).replace("<", "\\u003c")
+
+
 def _plain(text: str) -> str:
     return str(text or "").replace("<", "‹").replace(">", "›")
 
@@ -83,6 +105,7 @@ def build_page(graph: dict, highlight_ids: set[str], height: str, title: str = "
     )
     net.set_options(_OPTIONS)
 
+    links = {n["id"]: current_url(n.get("url")) for n in graph["nodes"]}
     for node in graph["nodes"]:
         highlighted = node["id"] in highlight_ids
         net.add_node(
@@ -90,7 +113,7 @@ def build_page(graph: dict, highlight_ids: set[str], height: str, title: str = "
             label=_plain(node.get("cite") or node["id"]),
             title=_plain(
                 f"{node.get('cite', '')}\n{node.get('title', '')}\n"
-                f"{node.get('url', '')}\nID: {node['id']}"
+                f"{links[node['id']]}\nID: {node['id']}"
             ),
             color=HIGHLIGHT_COLOR if highlighted
             else SOURCE_COLORS.get(node.get("source"), OTHER_COLOR),
@@ -114,7 +137,12 @@ def build_page(graph: dict, highlight_ids: set[str], height: str, title: str = "
             net.add_edge(
                 edge["from"], edge["to"], label=edge.get("label", ""), arrows="to")
 
-    page = _finish_page(net)
+    # Only web addresses may be opened
+    urls = {i: url for i, url in links.items() if url.startswith("https://")}
+    page = _finish_page(net).replace(
+        "</body>",
+        f"<script>window.lxUrls = {_script_json(urls)};</script>{_OPEN_SCRIPT}</body>",
+    )
     if title:
         page = page.replace(
             "<body>",
@@ -129,9 +157,13 @@ def _finish_page(net: Network) -> str:
     return page.replace("</body>", _CLICK_SCRIPT + "</body>")
 
 
-def _iframe(page: str, frame_height: int, label: str) -> str:
+def _iframe(page: str, frame_height: int, label: str, links: bool = False) -> str:
+    """*links* lets the drawing open web pages in new tabs."""
+    sandbox = "allow-scripts"
+    if links:
+        sandbox += " allow-popups allow-popups-to-escape-sandbox"
     return (
-        f'<iframe title="{html.escape(label)}" sandbox="allow-scripts" '
+        f'<iframe title="{html.escape(label)}" sandbox="{sandbox}" '
         f'allow="clipboard-write" style="width:100%;height:{frame_height}px;'
         f'border:1px solid #d1d5db;border-radius:8px;background:#fff" '
         f'srcdoc="{html.escape(page, quote=True)}"></iframe>'
@@ -150,7 +182,7 @@ def render_graph_html(
                 "Run a search to populate the graph.</p>")
     page = build_page(graph, highlight_ids or set(), height, title)
     frame_height = int(re.sub(r"\D", "", height) or 520) + (80 if title else 40)
-    return _iframe(page, frame_height, "Legal provision graph")
+    return _iframe(page, frame_height, "Legal provision graph", links=True)
 
 
 # ── Knowledge-base citation maps and response provenance ──────────────────────
@@ -215,6 +247,7 @@ def _message(text: str) -> str:
 
 def _wrap_html(
     net: Network, title: str, legend: str = "", focus: list[str] | None = None,
+    urls: dict[str, str] | None = None,
 ) -> str:
     """A title bar above the drawing, which is put in an iframe for gr.HTML()."""
     header = (
@@ -227,10 +260,15 @@ def _wrap_html(
     frame_height = int(re.sub(r"\D", "", str(net.height)) or 420) + 40
     page = _finish_page(net)
     if focus:
-        ids = json.dumps(focus).replace("<", "\\u003c")
+        ids = _script_json(focus)
         page = page.replace(
             "</body>", f"<script>window.lxFocus = {ids};</script></body>")
-    return header + _iframe(page, frame_height, title)
+    if urls:
+        page = page.replace(
+            "</body>",
+            f"<script>window.lxUrls = {_script_json(urls)};</script>"
+            f"{_OPEN_SCRIPT}</body>")
+    return header + _iframe(page, frame_height, title, links=bool(urls))
 
 
 def render_kb_citation_map(
@@ -238,7 +276,8 @@ def render_kb_citation_map(
 ) -> str:
     """
     Every provision cited in the selected knowledge bases, coloured by kind.
-    Needs no legal graph, so it draws no links.  *provision_ids* should be in
+    Needs no legal graph, so it draws no links.  A double-click on a case opens
+    it on CourtListener.  *provision_ids* should be in
     order of importance: the first 200 are drawn.
     """
     if not provision_ids:
@@ -253,12 +292,19 @@ def render_kb_citation_map(
     shown.sort(key=lambda pid: order.get(_kind(pid), len(order)))
 
     net = _dark_network(height, {"enabled": False})
+    urls: dict[str, str] = {}
     for position, pid in enumerate(shown):
         kind = _kind(pid)
+        link = case_url(pid) if kind == "CASE" else ""
+        if link:
+            urls[pid] = link
         net.add_node(
             pid, label=pid, color=KIND_COLORS.get(kind, "#888888"),
             shape=SOURCE_SHAPE.get(kind, "dot"), size=16, font=_GRID_FONT,
-            title=_plain(f"{pid}\nSource: {kind}"), **_grid(position, len(shown)),
+            title=_plain(
+                f"{pid}\nSource: {kind}"
+                + ("\nDouble-click to open on CourtListener" if link else "")),
+            **_grid(position, len(shown)),
         )
 
     title = f"KB Citation Map — {', '.join(kb_names)}"
@@ -266,7 +312,9 @@ def render_kb_citation_map(
         title += f" (showing the {len(shown)} most cited of {total:,})"
     return _wrap_html(
         net, title,
-        "Blue ◆ U.S.C.   Orange ■ C.F.R.   Green ● case   (scroll to zoom)",
+        "Blue ◆ U.S.C.   Orange ■ C.F.R.   Green ● case   (scroll to zoom"
+        + ("; double-click a case to open it on CourtListener)" if urls else ")"),
+        urls=urls,
     )
 
 

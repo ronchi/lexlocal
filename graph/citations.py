@@ -13,7 +13,9 @@ An id cannot say on its own whether its last piece is a subsection or part of a
 hyphenated section number (USC-42-2000e-2); the legal graph records which.
 """
 
+import functools
 import re
+from urllib.parse import quote
 
 _DASHES = str.maketrans({c: "-" for c in "‐‑‒–—−"})
 
@@ -91,6 +93,53 @@ def provision_id(kind: str, title, section: str) -> str:
         return f"USC-{title}-{section}"
     part, _, number = section.partition(".")
     return f"CFR-{title}-{part}-{number or '1'}"
+
+
+def usc_url(title, section: str) -> str:
+    """The official page of a U.S.C. section."""
+    return f"https://uscode.house.gov/us/usc/t{title}/s{section}"
+
+
+# The address form stored by earlier loads, which the site no longer serves
+_OLD_USC_URL_RE = re.compile(
+    r"https://uscode\.house\.gov/view\.xhtml\?req=granuleid:USC-prelim-"
+    r"title(\w+?)-section([^&]+)&.*")
+
+
+def current_url(url: str) -> str:
+    """A stored provision link, brought up to the address now served."""
+    m = _OLD_USC_URL_RE.fullmatch(url or "")
+    return usc_url(*m.groups()) if m else url or ""
+
+
+@functools.lru_cache(maxsize=1)
+def _reporter_names() -> dict[str, str]:
+    """Reporter abbreviations as printed ("F.3d"), by id form ("F3D")."""
+    import reporters_db  # the reporter list eyecite reads citations with
+
+    names: dict[str, str] = {}
+    for reporters in reporters_db.REPORTERS.values():
+        for reporter in reporters:
+            for edition in reporter["editions"]:
+                names.setdefault(re.sub(r"[^A-Za-z0-9]", "", edition).upper(), edition)
+    return names
+
+
+_CASE_ID_RE = re.compile(r"CASE-([A-Z0-9]+)-(\d+)-(\d+)")
+
+
+def case_url(case_id: str) -> str:
+    """
+    The CourtListener address for a cited case, such as "CASE-US-531-98".  The
+    address is built from the citation alone: nothing is looked up.  CourtListener
+    opens the opinion, or lists the candidates if the citation is ambiguous.
+    """
+    m = _CASE_ID_RE.fullmatch(case_id or "")
+    reporter = _reporter_names().get(m.group(1)) if m else None
+    if not reporter:
+        return ""
+    return "https://www.courtlistener.com/c/{}/{}/{}/".format(
+        quote(reporter, safe="."), m.group(2), m.group(3))
 
 
 def subsection_levels(text: str) -> list[str]:
