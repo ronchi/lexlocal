@@ -373,13 +373,13 @@ def build_ui() -> gr.Blocks:
                 found = get_neighbors(
                     [m["id"] for m in matches], LADYBUG_DIR, hops=int(hops),
                 )
-                merged, omitted = merge_graph(graph, found)
+                # A search replaces the view.  Only the research scope stays in it
+                kept = get_provisions(list(scope), LADYBUG_DIR)
+                merged, _ = merge_graph(found, {"nodes": kept, "edges": []})
                 merged = _with_links(merged)
             except Exception as exc:
                 return nothing(f"⚠ Search failed: {exc}")
             note = f"{len(matches)} match(es) for “{query.strip()}”."
-            if omitted:
-                note += f" {omitted} provision(s) did not fit; clear the view to see them."
             return (_results_frame(matches), merged, _draw(merged, scope),
                     _title(merged, scope, note))
 
