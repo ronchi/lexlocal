@@ -20,6 +20,7 @@ MAX_VIEW_NODES = 200
 SOURCE_COLORS = {
     "USC": "#4A90D9",
     "CFR": "#E67E22",
+    "TX": "#8E44AD",
     "DOC": "#27AE60",
 }
 OTHER_COLOR = "#95A5A6"
@@ -195,9 +196,9 @@ COLORS = {
     "context":     "#555555",  # grey: graph neighbour shown for context
 }
 # Citation map colours, by kind of authority
-KIND_COLORS = {"USC": "#4A90D9", "CFR": "#E67E22", "CASE": "#27AE60"}
-SOURCE_SHAPE = {"USC": "diamond", "CFR": "square", "CASE": "dot"}
-_SHAPE_NAMES = "◆ U.S.C.   ■ C.F.R.   ● case or other"
+KIND_COLORS = {"USC": "#4A90D9", "CFR": "#E67E22", "TX": "#8E44AD", "CASE": "#27AE60"}
+SOURCE_SHAPE = {"USC": "diamond", "CFR": "square", "TX": "triangle", "CASE": "dot"}
+_SHAPE_NAMES = "◆ U.S.C.   ■ C.F.R.   ▲ Texas   ● case or other"
 
 _DARK = "#1a1a2e"
 _GRID_STEP = (270, 80)
@@ -312,7 +313,7 @@ def render_kb_citation_map(
         title += f" (showing the {len(shown)} most cited of {total:,})"
     return _wrap_html(
         net, title,
-        "Blue ◆ U.S.C.   Orange ■ C.F.R.   Green ● case   (scroll to zoom"
+        "Blue ◆ U.S.C.   Orange ■ C.F.R.   Purple ▲ Texas   Green ● case   (scroll to zoom"
         + ("; double-click a case to open it on CourtListener)" if urls else ")"),
         urls=urls,
     )

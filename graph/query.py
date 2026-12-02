@@ -33,7 +33,7 @@ def _provision(row: list) -> dict:
 def search_provisions(
     query_text: str,
     db_path: str,
-    source: str | None = None,      # "USC" | "CFR" | None for both
+    source: str | None = None,      # "USC" | "CFR" | "TX" | None for all
     title_num: int | None = None,
     part_num: int | None = None,
     limit: int = 50,

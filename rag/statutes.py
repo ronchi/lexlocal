@@ -1,5 +1,6 @@
 """
-Statute and regulation source files (usc_title_*.xml, cfr_title_*.xml), such as
+Statute and regulation source files (usc_title_*.xml, cfr_title_*.xml,
+tx_code_*.xml), such as
 those LexGraph saves in data/legal_sources/.  Each section becomes its own text,
 tagged with its provision id.
 """
@@ -8,11 +9,14 @@ import re
 from pathlib import Path
 
 _USC_FILE_RE = re.compile(r"^usc_title_(\d+a?)(?:[_.\-].*)?\.xml$", re.IGNORECASE)
+_TX_FILE_RE = re.compile(r"^tx_code_([A-Z0-9]{2})\.xml$")
 _CFR_FILE_RE = re.compile(r"^cfr_title_(\d+)(?:_part_(\d+))?(?:[_.\-].*)?\.xml$", re.IGNORECASE)
 
 
 def is_statute_file(path: Path) -> bool:
-    return bool(_USC_FILE_RE.match(path.name) or _CFR_FILE_RE.match(path.name))
+    return bool(
+        _USC_FILE_RE.match(path.name) or _CFR_FILE_RE.match(path.name)
+        or _TX_FILE_RE.match(path.name))
 
 
 def _cfr_parts_in(xml_bytes: bytes) -> list[int]:
@@ -48,8 +52,12 @@ def load_statute_sections(path: Path) -> list[tuple[str, str]]:
         title = int(m.group(1))
         parts = [int(m.group(2))] if m.group(2) else _cfr_parts_in(xml_bytes)
         provisions = [p for part in parts for p in parse_part(xml_bytes, title, part)]
+    elif _TX_FILE_RE.match(path.name):
+        from graph.tx_ingestion import load_saved
+        provisions = load_saved(xml_bytes)
     else:
-        raise ValueError("Not a usc_title_*.xml or cfr_title_*.xml file.")
+        raise ValueError(
+            "Not a usc_title_*.xml, cfr_title_*.xml or tx_code_*.xml file.")
 
     sections: dict[str, str] = {}
     for p in provisions:

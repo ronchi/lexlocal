@@ -17,6 +17,8 @@ import functools
 import re
 from urllib.parse import quote
 
+from graph import texas
+
 _DASHES = str.maketrans({c: "-" for c in "‐‑‒–—−"})
 
 # 26 U.S.C. § 501   /   49 U.S.C. 60101   /   26 U.S.C. §§ 501
@@ -166,6 +168,8 @@ def subsection_cite(section_cite: str, levels: list[str]) -> str:
 
 def source_key(node_id: str) -> str:
     """The loaded source a provision belongs to, named as in the graph registry."""
+    if key := texas.source_key(node_id):
+        return key
     if m := _USC_ID_RE.match(node_id):
         return f"USC-{m.group(1)}"
     if m := _CFR_ID_RE.match(node_id):
@@ -175,6 +179,8 @@ def source_key(node_id: str) -> str:
 
 def cite_for(node_id: str) -> str:
     """The printed citation for a provision id."""
+    if node_id.startswith("TX-") and (cite := texas.cite_for(node_id)):
+        return cite
     if m := _USC_ID_RE.match(node_id):
         return f"{m.group(1)} U.S.C. § {m.group(2)}"
     if m := _CFR_ID_RE.match(node_id):
@@ -228,6 +234,9 @@ def subsection_citations(text: str, **kwargs) -> list[tuple[int, str, str]]:
             levels = subsection_levels(
                 inside.group(0) if inside else text[end:end + 40])
         found.append((start, with_subsections(section_id, levels), section_id))
+    for start, _, texas_id, levels in texas.locate(text.replace("’", "'")):
+        found.append((start, with_subsections(texas_id, levels), texas_id))
+    found.sort(key=lambda item: item[0])
     return found
 
 

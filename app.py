@@ -311,7 +311,7 @@ _FILE_TYPES = [
     ("Excel (.xlsx)", ".xlsx"),
     ("OpenDocument (.odt)", ".odt"),
     ("Text (.txt)", ".txt"),
-    ("Statute XML (usc_title_*.xml, cfr_title_*.xml)", ".xml"),
+    ("Statute XML (usc_title_*, cfr_title_*, tx_code_*)", ".xml"),
 ]
 _DEFAULT_FILE_TYPES = [".pdf", ".docx", ".md", ".txt", ".xml"]
 

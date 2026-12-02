@@ -301,12 +301,13 @@ def record_source(key: str, entry: dict) -> None:
 def delete_source(key: str, db_dir: str) -> int:
     """
     Remove loaded provisions by source id: "USC-26", "CFR-49" (every loaded part
-    of the title) or "CFR-49-192".  Returns the number of provisions deleted.
+    of the title), "CFR-49-192" or "TX-PE" (a Texas code).  Returns the number of provisions deleted.
     """
     from config import load_graph_registry, save_graph_registry
     key = (key or "").strip().upper()
-    if not re.fullmatch(r"USC-\d+A?|CFR-\d+(-\d+)?", key):
-        raise KeyError(f"'{key}' is not a source id such as USC-26, CFR-49 or CFR-49-192.")
+    if not re.fullmatch(r"USC-\d+A?|CFR-\d+(-\d+)?|TX-[A-Z0-9]{2}", key):
+        raise KeyError(
+            f"'{key}' is not a source id such as USC-26, CFR-49, CFR-49-192 or TX-PE.")
     if key.startswith("USC-") and key.endswith("A"):
         key = key[:-1] + "a"  # appendix titles are written "5a"
     prefix = key + "-"

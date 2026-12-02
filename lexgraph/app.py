@@ -11,6 +11,7 @@ This application is distributed under the MIT license.
 """
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -141,6 +142,12 @@ def build_ui() -> gr.Blocks:
                     )
                     phmsa_btn = gr.Button("🔧 PHMSA Preset (49 CFR 191–199)")
                     cfr_btn = gr.Button("Load CFR Parts", variant="primary")
+                    tx_codes_tb = gr.Textbox(
+                        label="Texas codes",
+                        placeholder="Codes, comma-separated, e.g. PE, FA, CN "
+                        "(CN = Constitution; ALL = everything)",
+                    )
+                    tx_btn = gr.Button("Load Texas Statutes", variant="primary")
                     ingest_log = gr.Textbox(
                         label="Loading log", lines=6, interactive=False,
                     )
@@ -158,7 +165,7 @@ def build_ui() -> gr.Blocks:
                 )
                 with gr.Row():
                     source_dd = gr.Dropdown(
-                        ["All Sources", "USC", "CFR"], value="All Sources",
+                        ["All Sources", "USC", "CFR", "TX"], value="All Sources",
                         label="Source",
                     )
                     title_filter_tb = gr.Textbox(
@@ -209,7 +216,7 @@ def build_ui() -> gr.Blocks:
                 refresh_status_btn = gr.Button("↺ Refresh")
                 delete_source_tb = gr.Textbox(
                     show_label=False,
-                    placeholder="Source ID to delete (e.g. CFR-49)",
+                    placeholder="Source ID to delete (e.g. CFR-49 or TX-PE)",
                 )
                 delete_source_btn = gr.Button("🗑 Delete Source", variant="stop")
                 delete_status = gr.Markdown("")
@@ -278,9 +285,25 @@ def build_ui() -> gr.Blocks:
 
             yield from stream_job(job)
 
+        def tx_fn(codes_text):
+            codes = [c for c in re.split(r"[,\s]+", (codes_text or "").upper()) if c]
+            if not codes:
+                yield "⚠ Enter Texas code letters such as PE or FA, CN for the Constitution, or ALL."
+                return
+
+            def job(log):
+                from graph.tx_ingestion import download_texas
+                try:
+                    download_texas(None if codes == ["ALL"] else codes, LADYBUG_DIR, log)
+                except Exception as exc:
+                    log(f"✗ Texas load failed: {exc}")
+
+            yield from stream_job(job)
+
         for button, fn, inputs in (
             (usc_btn, usc_fn, [usc_titles_tb]),
             (cfr_btn, cfr_fn, [cfr_title_tb, cfr_parts_tb]),
+            (tx_btn, tx_fn, [tx_codes_tb]),
         ):
             button.click(
                 fn, inputs=inputs, outputs=[ingest_log], concurrency_id="graph-write",
