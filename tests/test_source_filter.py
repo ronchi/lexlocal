@@ -44,6 +44,30 @@ class SourceFilter(unittest.TestCase):
         self.assertEqual(self.sources(["USC", "TX"]), {"USC", "TX"})
         self.assertEqual(self.sources(["USC", "CFR"]), {"USC"})
 
+    def limited(self, limits, source=None):
+        found = search_provisions("a", self.db, source=source, limits=limits, limit=200)
+        return {p["source"] for p in found}
+
+    def test_a_limit_narrows_only_its_own_source(self):
+        # Texas Penal Code is code 24; the U.S. Code test title is 99
+        self.assertEqual(self.limited({"USC": {"titles": [98]}}), {"TX"})
+        self.assertEqual(self.limited({"USC": {"titles": [99]}}), {"USC", "TX"})
+        self.assertEqual(self.limited({"TX": {"titles": [1]}}), {"USC"})
+        self.assertEqual(self.limited({"TX": {"titles": [1, 24]}}), {"USC", "TX"})
+
+    def test_limits_with_chosen_sources(self):
+        both = ["USC", "TX"]
+        self.assertEqual(self.limited({"TX": {"titles": [1]}}, both), {"USC"})
+        self.assertEqual(self.limited({"USC": {"titles": [98]}, "TX": {"titles": [24]}}, both), {"TX"})
+        self.assertEqual(self.limited({"USC": {"titles": [98]}, "TX": {"titles": [1]}}, both), set())
+
+    def test_a_limit_on_a_source_not_chosen_is_ignored(self):
+        self.assertEqual(self.limited({"TX": {"titles": [1]}}, ["USC"]), {"USC"})
+        self.assertEqual(self.limited({"USC": {"titles": []}, "CFR": {"parts": [192]}}), {"USC", "TX"})
+
+    def test_parts_limit_cfr_sections(self):
+        self.assertEqual(self.limited({"USC": {"parts": [5]}}), {"TX"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@ import pandas as pd
 
 from config import LADYBUG_DIR, LEGAL_SOURCES_DIR, PLANS_DIR, load_graph_registry
 from graph.citations import PHMSA_PARTS
+from graph.texas import CODES as TEXAS_CODES
 from graph.query import (
     MAX_VIEW_NODES, get_neighbors, get_provisions, resolve_provisions,
     search_provisions,
@@ -163,16 +164,26 @@ def build_ui() -> gr.Blocks:
                     show_label=False,
                     placeholder="Search citation or keyword (e.g. '192.611' or 'plastic pipe')",
                 )
-                with gr.Row():
-                    source_dd = gr.Dropdown(
-                        ["USC", "CFR", "TX"], value=[], multiselect=True,
-                        label="Sources", info="Leave empty to search all sources",
+                source_dd = gr.Dropdown(
+                    ["USC", "CFR", "TX"], value=[], multiselect=True,
+                    label="Sources", info="Leave empty to search all sources",
+                )
+                # Each source is limited by its own titles or parts; blank = whole source
+                with gr.Group(visible=True) as usc_limits:
+                    usc_title_filter_tb = gr.Textbox(
+                        label="USC titles", placeholder="e.g. 35, 42 (blank = all)",
                     )
-                    title_filter_tb = gr.Textbox(
-                        label="Title", placeholder="Title number (optional)",
+                with gr.Group(visible=True) as cfr_limits:
+                    cfr_title_filter_tb = gr.Textbox(
+                        label="CFR titles", placeholder="e.g. 49 (blank = all)",
                     )
-                    part_filter_tb = gr.Textbox(
-                        label="Part", placeholder="Part number (optional, CFR only)",
+                    cfr_part_filter_tb = gr.Textbox(
+                        label="CFR parts", placeholder="e.g. 192, 195 (blank = all)",
+                    )
+                with gr.Group(visible=True) as tx_limits:
+                    tx_code_filter_tb = gr.Textbox(
+                        label="Texas codes",
+                        placeholder="e.g. PE, FA, CN (blank = all)",
                     )
                 hops_sl = gr.Slider(
                     0, 3, value=1, step=1, label="Expand neighbors (hops)",
@@ -310,7 +321,36 @@ def build_ui() -> gr.Blocks:
             ).then(_status_frame, outputs=[status_df]).then(fn=None, js=REDRAW_TABLES_JS)
 
         # ── Search, expand and clear ──────────────────────────────────────
-        def search_fn(query, source, title_text, part_text, hops, graph, scope):
+        def show_limits(sources):
+            """Only the limit boxes of the chosen sources; all of them if none is."""
+            return [gr.update(visible=not sources or name in sources)
+                    for name in ("USC", "CFR", "TX")]
+
+        source_dd.change(
+            show_limits, inputs=[source_dd],
+            outputs=[usc_limits, cfr_limits, tx_limits],
+        )
+
+        def source_limits(usc_titles, cfr_titles, cfr_parts, tx_codes):
+            """The per-source limits the boxes describe, as search_provisions() takes."""
+            texas_ids = []
+            for letters in re.split(r"[,\s]+", (tx_codes or "").upper()):
+                if not letters:
+                    continue
+                if letters not in TEXAS_CODES:
+                    raise ValueError(
+                        f"'{letters}' is not a Texas code: choose from "
+                        + ", ".join(sorted(TEXAS_CODES)) + ".")
+                texas_ids.append(TEXAS_CODES[letters][0])
+            return {
+                "USC": {"titles": parse_numbers(usc_titles)},
+                "CFR": {"titles": parse_numbers(cfr_titles),
+                        "parts": parse_numbers(cfr_parts)},
+                "TX": {"titles": texas_ids},
+            }
+
+        def search_fn(query, source, usc_titles, cfr_titles, cfr_parts, tx_codes,
+                      hops, graph, scope):
             def nothing(message):
                 return (_results_frame([]), graph, _draw(graph, scope),
                         _title(graph, scope, message))
@@ -318,13 +358,12 @@ def build_ui() -> gr.Blocks:
             if not (query or "").strip():
                 return nothing("⚠ Enter a citation or keywords to search for.")
             try:
-                title_num = parse_numbers(title_text)
-                part_num = parse_numbers(part_text)
+                limits = source_limits(usc_titles, cfr_titles, cfr_parts, tx_codes)
+            except ValueError as exc:
+                return nothing(f"⚠ {exc}")
+            try:
                 matches = search_provisions(
-                    query, LADYBUG_DIR,
-                    source=source or None,
-                    title_num=title_num[0] if title_num else None,
-                    part_num=part_num[0] if part_num else None,
+                    query, LADYBUG_DIR, source=source or None, limits=limits,
                 )
                 if not matches:
                     return nothing(
@@ -344,7 +383,8 @@ def build_ui() -> gr.Blocks:
             return (_results_frame(matches), merged, _draw(merged, scope),
                     _title(merged, scope, note))
 
-        _search_inputs = [search_tb, source_dd, title_filter_tb, part_filter_tb,
+        _search_inputs = [search_tb, source_dd, usc_title_filter_tb,
+                          cfr_title_filter_tb, cfr_part_filter_tb, tx_code_filter_tb,
                           hops_sl, _graph, _scope]
         _search_outputs = [results_df, _graph, graph_html, graph_title_md]
         for trigger in (search_btn.click, search_tb.submit):
