@@ -33,7 +33,7 @@ def _provision(row: list) -> dict:
 def search_provisions(
     query_text: str,
     db_path: str,
-    source: str | None = None,      # "USC" | "CFR" | "TX" | None for all
+    source: str | list[str] | None = None,  # "USC", "CFR", "TX", several, or None for all
     title_num: int | None = None,
     part_num: int | None = None,
     limit: int = 50,
@@ -51,8 +51,8 @@ def search_provisions(
 
     filters, base = [], {}
     if source:
-        filters.append("p.source = $source")
-        base["source"] = source
+        filters.append("p.source IN $sources")
+        base["sources"] = [source] if isinstance(source, str) else list(source)
     if title_num is not None:
         filters.append("p.title_num = $title_num")
         base["title_num"] = int(title_num)

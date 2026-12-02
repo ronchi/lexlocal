@@ -165,8 +165,8 @@ def build_ui() -> gr.Blocks:
                 )
                 with gr.Row():
                     source_dd = gr.Dropdown(
-                        ["All Sources", "USC", "CFR", "TX"], value="All Sources",
-                        label="Source",
+                        ["USC", "CFR", "TX"], value=[], multiselect=True,
+                        label="Sources", info="Leave empty to search all sources",
                     )
                     title_filter_tb = gr.Textbox(
                         label="Title", placeholder="Title number (optional)",
@@ -322,7 +322,7 @@ def build_ui() -> gr.Blocks:
                 part_num = parse_numbers(part_text)
                 matches = search_provisions(
                     query, LADYBUG_DIR,
-                    source=None if source == "All Sources" else source,
+                    source=source or None,
                     title_num=title_num[0] if title_num else None,
                     part_num=part_num[0] if part_num else None,
                 )
