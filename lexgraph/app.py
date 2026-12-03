@@ -22,6 +22,7 @@ import pandas as pd
 
 from config import LADYBUG_DIR, LEGAL_SOURCES_DIR, PLANS_DIR, load_graph_registry
 from graph.citations import PHMSA_PARTS
+from graph.loaded import loaded_summary, reload_notices
 from graph.texas import CODES as TEXAS_CODES
 from graph.query import (
     MAX_VIEW_NODES, get_neighbors, get_provisions, resolve_provisions,
@@ -61,6 +62,10 @@ def _scope_frame(scope: list[str]) -> pd.DataFrame:
         ],
         columns=_SCOPE_COLUMNS,
     )
+
+
+def _loaded_markdown() -> str:
+    return loaded_summary(load_graph_registry())
 
 
 def _status_frame() -> pd.DataFrame:
@@ -131,6 +136,7 @@ def build_ui() -> gr.Blocks:
             # ── Controls ──────────────────────────────────────────────────
             with gr.Column(scale=35, min_width=360):
                 with gr.Accordion("⬇ Load Legal Sources", open=False):
+                    loaded_md = gr.Markdown(_loaded_markdown())
                     usc_titles_tb = gr.Textbox(
                         label="USC titles",
                         placeholder="Title numbers, comma-separated, e.g. 26, 49",
@@ -271,6 +277,8 @@ def build_ui() -> gr.Blocks:
 
             def job(log):
                 from graph.usc_ingestion import download_usc_title
+                for line in reload_notices(load_graph_registry(), usc_titles=titles):
+                    log(line)
                 for title in titles:
                     try:
                         download_usc_title(title, LADYBUG_DIR, log)
@@ -292,6 +300,9 @@ def build_ui() -> gr.Blocks:
 
             def job(log):
                 from graph.cfr_ingestion import download_cfr_parts
+                for line in reload_notices(
+                        load_graph_registry(), cfr_title=titles[0], cfr_parts=parts):
+                    log(line)
                 download_cfr_parts(titles[0], parts or None, LADYBUG_DIR, log)
 
             yield from stream_job(job)
@@ -304,6 +315,10 @@ def build_ui() -> gr.Blocks:
 
             def job(log):
                 from graph.tx_ingestion import download_texas
+                for line in reload_notices(
+                        load_graph_registry(),
+                        tx_codes=list(TEXAS_CODES) if codes == ["ALL"] else codes):
+                    log(line)
                 try:
                     download_texas(None if codes == ["ALL"] else codes, LADYBUG_DIR, log)
                 except Exception as exc:
@@ -318,7 +333,9 @@ def build_ui() -> gr.Blocks:
         ):
             button.click(
                 fn, inputs=inputs, outputs=[ingest_log], concurrency_id="graph-write",
-            ).then(_status_frame, outputs=[status_df]).then(fn=None, js=REDRAW_TABLES_JS)
+            ).then(_status_frame, outputs=[status_df]).then(
+                _loaded_markdown, outputs=[loaded_md],
+            ).then(fn=None, js=REDRAW_TABLES_JS)
 
         # ── Search, expand and clear ──────────────────────────────────────
         def show_limits(sources):
@@ -521,7 +538,9 @@ def build_ui() -> gr.Blocks:
 
         # ── Graph status ──────────────────────────────────────────────────
         for trigger in (refresh_status_btn.click, demo.load):
-            trigger(_status_frame, outputs=[status_df]).then(fn=None, js=REDRAW_TABLES_JS)
+            trigger(_status_frame, outputs=[status_df]).then(
+                _loaded_markdown, outputs=[loaded_md],
+            ).then(fn=None, js=REDRAW_TABLES_JS)
 
         def delete_fn(key, scope):
             try:
@@ -544,7 +563,8 @@ def build_ui() -> gr.Blocks:
             outputs=[status_df, delete_status, _graph, graph_html, graph_title_md,
                      scope_df],
             concurrency_id="graph-write",
-        ).then(fn=None, js=REDRAW_TABLES_JS)
+        ).then(_loaded_markdown, outputs=[loaded_md]).then(
+            fn=None, js=REDRAW_TABLES_JS)
 
     return demo
 
