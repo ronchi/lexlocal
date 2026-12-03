@@ -12,6 +12,8 @@ This application is distributed under the MIT license.
 
 import argparse
 import html
+import threading
+import time
 import re
 import sys
 from pathlib import Path
@@ -42,6 +44,8 @@ from graph.visualize import render_graph_html
 from ui_common import REDRAW_TABLES_JS, header_html, parse_numbers, stream_job
 
 DEFAULT_PORT = 7861
+_SEARCH_TIMEOUT = 180   # seconds CourtListener may take per request
+_SEARCH_DEADLINE = 300  # seconds before the search is given up
 _RESULT_COLUMNS = ["✓", "ID", "Citation", "Title", "Source"]
 _SCOPE_COLUMNS = ["ID", "Citation", "Title"]
 _EMPTY_GRAPH = {"nodes": [], "edges": []}
@@ -289,6 +293,7 @@ def build_ui() -> gr.Blocks:
                         whole_cb = gr.Checkbox(
                             label="Whole section (ignore the subsection)", value=False)
                         cases_max = gr.Slider(10, 200, value=25, step=5, label="Most cases to list")
+                    cases_stop_btn = gr.Button("⏹ Stop", variant="stop", size="sm")
                     cases_df = gr.Dataframe(
                         headers=_CASE_COLUMNS, datatype=["str", "markdown", "str", "str", "str"],
                         interactive=False, wrap=True,
@@ -304,34 +309,67 @@ def build_ui() -> gr.Blocks:
                     case_go_btn = gr.Button("go", elem_id="lx-case-go")
                 _cases = gr.State([])
 
+        _none = gr.update()
+        _no_rows = pd.DataFrame(columns=_CASE_COLUMNS)
+        _no_picks = gr.update(choices=[], value=[])
+
         def show_cases(node_id, graph, tx_only, whole, limit):
             """List cases that cite the right-clicked provision, newest first."""
             nodes = {n["id"]: n for n in graph["nodes"]}
             if node_id not in nodes:           # only provisions on screen are searched
-                return gr.update(), "That provision is no longer in the drawing.", \
-                    pd.DataFrame(columns=_CASE_COLUMNS), gr.update(choices=[], value=[]), []
+                yield _none, "That provision is no longer in the drawing.", _no_rows, _no_picks, []
+                return
             cite = nodes[node_id].get("cite") or cite_for(node_id)
             query = caselaw.query_for(cite, include_subsection=not whole)
             if not query:
-                return gr.update(open=True), f"No case-law search is defined for {cite}.", \
-                    pd.DataFrame(columns=_CASE_COLUMNS), gr.update(choices=[], value=[]), []
+                yield gr.update(open=True), f"No case-law search is defined for {cite}.", \
+                    _no_rows, _no_picks, []
+                return
             web = caselaw.web_url(cite, not whole, bool(tx_only))
             token = (load_settings().get("cl_api_token") or "").strip()
             shown = f"**{cite}** · search sent: `{query}`"
             if not token:
-                return gr.update(open=True), (
+                yield gr.update(open=True), (
                     f"{shown}\n\nCourtListener's search needs a free API token: add yours on "
                     f"LexLocal's Settings tab. You can still [open the search on CourtListener]({web})."
-                ), pd.DataFrame(columns=_CASE_COLUMNS), gr.update(choices=[], value=[]), []
-            try:
-                data = search_opinions(
-                    query, token, semantic=False,
-                    court=caselaw.TEXAS_STATE_COURTS if tx_only else "",
-                    page_size=int(limit), order_by=caselaw.NEWEST_FIRST,
-                )
-            except Exception as exc:
-                return gr.update(open=True), f"{shown}\n\n✗ CourtListener search failed: {exc}", \
-                    pd.DataFrame(columns=_CASE_COLUMNS), gr.update(choices=[], value=[]), []
+                ), _no_rows, _no_picks, []
+                return
+
+            box: dict = {}
+
+            def work():
+                try:
+                    box["data"] = search_opinions(
+                        query, token, semantic=False,
+                        court=caselaw.TEXAS_STATE_COURTS if tx_only else "",
+                        page_size=int(limit), order_by=caselaw.NEWEST_FIRST,
+                        timeout=_SEARCH_TIMEOUT,
+                    )
+                except Exception as exc:
+                    box["error"] = exc
+
+            thread = threading.Thread(target=work, daemon=True)
+            started = time.monotonic()
+            thread.start()
+            while thread.is_alive() and time.monotonic() - started < _SEARCH_DEADLINE:
+                thread.join(1.0)
+                waited = int(time.monotonic() - started)
+                yield gr.update(open=True), (
+                    f"{shown}\n\n⏳ Waiting for CourtListener… {waited} s. A common citation can "
+                    f"take a minute or two to count. Press **Stop** to cancel."
+                ), _none, _none, _none
+            if thread.is_alive():
+                yield gr.update(open=True), (
+                    f"{shown}\n\n✗ CourtListener did not answer in {_SEARCH_DEADLINE} s. Try "
+                    f"again later, or [open the search on CourtListener]({web})."
+                ), _no_rows, _no_picks, []
+                return
+            if "error" in box:
+                yield gr.update(open=True), (
+                    f"{shown}\n\n✗ CourtListener search failed: {box['error']}"
+                ), _no_rows, _no_picks, []
+                return
+            data = box["data"]
             results = data["results"]
             rows = []
             for r in results:
@@ -345,21 +383,30 @@ def build_ui() -> gr.Blocks:
                     ", ".join(_plain_text(c) for c in (r.get("citation") or [])),
                     _plain_text(ops[0].get("snippet", ""))[:240],
                 ])
-            note = (
-                f"{shown}\n\n{data.get('count', len(results))} case(s) found, newest first; "
-                f"showing {len(results)}. A match is a lead to read, not proof that the case "
-                f"turns on the provision. [Open this search on CourtListener]({web})."
-            )
-            return (
-                gr.update(open=True), note,
+            total = data.get("count") or len(results)
+            more = (f" Raise **Most cases to list** (up to 200) to see more; the rest are on "
+                    f"CourtListener." if total > len(results) else "")
+            yield (
+                gr.update(open=True),
+                f"{shown}\n\nCourtListener reports **{total}** matching case(s). Listing the "
+                f"newest **{len(results)}**, in {int(time.monotonic() - started)} s. LexGraph "
+                f"does not read the opinions; it only lists them.{more} A match is a lead, not "
+                f"proof that the case turns on the provision. [Open this search on "
+                f"CourtListener]({web}).",
                 pd.DataFrame(rows, columns=_CASE_COLUMNS),
                 gr.update(choices=make_checkbox_choices(results), value=[]), results,
             )
 
-        case_go_btn.click(
+        case_search = case_go_btn.click(
             show_cases, [case_id_tb, _graph, tx_only_cb, whole_cb, cases_max],
             [cases_acc, cases_msg, cases_df, cases_pick, _cases],
-        ).then(None, None, None, js=REDRAW_TABLES_JS)
+            show_progress="hidden", concurrency_limit=None,
+        )
+        case_search.then(None, None, None, js=REDRAW_TABLES_JS)
+        cases_stop_btn.click(
+            lambda: "⏹ Stopped. Right-click a node to search again.", None, cases_msg,
+            cancels=[case_search],
+        )
 
         def save_cases(results, labels, folder_name):
             if not labels:

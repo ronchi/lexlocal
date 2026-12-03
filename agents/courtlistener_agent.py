@@ -45,6 +45,7 @@ def search_opinions(
     filed_before: str = "",
     page_size: int = 20,
     order_by: str = "score desc",
+    timeout: float | None = None,
 ) -> dict:
     """
     Search CourtListener for court opinions, with automatic pagination.
@@ -62,6 +63,8 @@ def search_opinions(
     filed_after : Lower date bound (YYYY-MM-DD).
     filed_before: Upper date bound (YYYY-MM-DD).
     page_size   : Maximum total results (up to 1000); pages fetched automatically.
+    timeout     : Seconds to wait for each request (default 60).  CourtListener can
+                  take over a minute to count a very common citation.
     order_by    : Sort for a query search: "score desc" (default) or "dateFiled desc"
                   for newest first.  Ignored when browsing without a query.
 
@@ -77,7 +80,7 @@ def search_opinions(
         headers["Authorization"] = f"Token {api_token.strip()}"
 
     with httpx.Client(
-        timeout=_SEARCH_TIMEOUT,
+        timeout=timeout or _SEARCH_TIMEOUT,
         follow_redirects=True,
         headers=headers,
     ) as client:
