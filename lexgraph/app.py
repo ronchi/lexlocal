@@ -11,6 +11,8 @@ This application is distributed under the MIT license.
 """
 
 import argparse
+import html
+import re
 import sys
 from pathlib import Path
 
@@ -19,8 +21,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import gradio as gr
 import pandas as pd
 
-from config import LADYBUG_DIR, LEGAL_SOURCES_DIR, PLANS_DIR, load_graph_registry
+from agents.courtlistener_agent import (
+    CL_BASE, download_opinions, make_checkbox_choices, search_opinions,
+)
+from config import (
+    DATA_DIR, LADYBUG_DIR, LEGAL_SOURCES_DIR, PLANS_DIR, load_graph_registry, load_settings,
+)
+from graph import caselaw
+from graph.citations import cite_for
 from graph.citations import PHMSA_PARTS
+from graph.loaded import loaded_summary, reload_notices
+from graph.texas import CODES as TEXAS_CODES
 from graph.query import (
     MAX_VIEW_NODES, get_neighbors, get_provisions, resolve_provisions,
     search_provisions,
@@ -34,12 +45,33 @@ DEFAULT_PORT = 7861
 _RESULT_COLUMNS = ["✓", "ID", "Citation", "Title", "Source"]
 _SCOPE_COLUMNS = ["ID", "Citation", "Title"]
 _EMPTY_GRAPH = {"nodes": [], "edges": []}
+_CASE_COLUMNS = ["Filed", "Case", "Court", "Citations", "Excerpt"]
+# A right-click in the drawing posts the node's id here; these hidden boxes hand it to Python
+_BRIDGE_JS = """
+() => {
+  window.addEventListener("message", (ev) => {
+    const d = ev.data;
+    if (!d || d.lexgraph !== "cases" || typeof d.id !== "string") return;
+    const box = document.querySelector("#lx-case-id textarea, #lx-case-id input");
+    const go = document.querySelector("#lx-case-go");
+    if (!box || !go) return;
+    box.value = d.id;
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    setTimeout(() => go.click(), 150);
+  });
+}
+"""
 # Make the ✓ boxes visible and keep the table's cell menu from covering them
 _CSS = """
 footer { display: none !important; }
+#lx-bridge { display: none !important; }
 .lx-results input[type=checkbox] { border: 2px solid #4b5563 !important; }
 .lx-results .cell-menu-button { display: none !important; }
 """
+
+
+def _plain_text(text: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", str(text or ""))).strip()
 
 
 def _results_frame(matches: list[dict]) -> pd.DataFrame:
@@ -59,6 +91,10 @@ def _scope_frame(scope: list[str]) -> pd.DataFrame:
         ],
         columns=_SCOPE_COLUMNS,
     )
+
+
+def _loaded_markdown() -> str:
+    return loaded_summary(load_graph_registry())
 
 
 def _status_frame() -> pd.DataFrame:
@@ -111,7 +147,7 @@ def _title(graph: dict, scope: list[str], note: str = "") -> str:
     text = (
         f"**{len(graph['nodes'])}** provision(s) shown (limit {MAX_VIEW_NODES}) · "
         f"**{len(shown & set(scope))}** of them in scope, drawn in red. "
-        "Double-click a node to open its official page."
+        "Double-click a node to open its official page; right-click for case law."
     )
     if any(e["label"] == "CONTAINS" for e in graph["edges"]):
         text += " Dashed lines join a provision to its subsections."
@@ -129,6 +165,7 @@ def build_ui() -> gr.Blocks:
             # ── Controls ──────────────────────────────────────────────────
             with gr.Column(scale=35, min_width=360):
                 with gr.Accordion("⬇ Load Legal Sources", open=False):
+                    loaded_md = gr.Markdown(_loaded_markdown())
                     usc_titles_tb = gr.Textbox(
                         label="USC titles",
                         placeholder="Title numbers, comma-separated, e.g. 26, 49",
@@ -141,6 +178,12 @@ def build_ui() -> gr.Blocks:
                     )
                     phmsa_btn = gr.Button("🔧 PHMSA Preset (49 CFR 191–199)")
                     cfr_btn = gr.Button("Load CFR Parts", variant="primary")
+                    tx_codes_tb = gr.Textbox(
+                        label="Texas codes",
+                        placeholder="Codes, comma-separated, e.g. PE, FA, CN "
+                        "(CN = Constitution; ALL = everything)",
+                    )
+                    tx_btn = gr.Button("Load Texas Statutes", variant="primary")
                     ingest_log = gr.Textbox(
                         label="Loading log", lines=6, interactive=False,
                     )
@@ -156,16 +199,26 @@ def build_ui() -> gr.Blocks:
                     show_label=False,
                     placeholder="Search citation or keyword (e.g. '192.611' or 'plastic pipe')",
                 )
-                with gr.Row():
-                    source_dd = gr.Dropdown(
-                        ["All Sources", "USC", "CFR"], value="All Sources",
-                        label="Source",
+                source_dd = gr.Dropdown(
+                    ["USC", "CFR", "TX"], value=[], multiselect=True,
+                    label="Sources", info="Leave empty to search all sources",
+                )
+                # Each source is limited by its own titles or parts; blank = whole source
+                with gr.Group(visible=True) as usc_limits:
+                    usc_title_filter_tb = gr.Textbox(
+                        label="USC titles", placeholder="e.g. 35, 42 (blank = all)",
                     )
-                    title_filter_tb = gr.Textbox(
-                        label="Title", placeholder="Title number (optional)",
+                with gr.Group(visible=True) as cfr_limits:
+                    cfr_title_filter_tb = gr.Textbox(
+                        label="CFR titles", placeholder="e.g. 49 (blank = all)",
                     )
-                    part_filter_tb = gr.Textbox(
-                        label="Part", placeholder="Part number (optional, CFR only)",
+                    cfr_part_filter_tb = gr.Textbox(
+                        label="CFR parts", placeholder="e.g. 192, 195 (blank = all)",
+                    )
+                with gr.Group(visible=True) as tx_limits:
+                    tx_code_filter_tb = gr.Textbox(
+                        label="Texas codes",
+                        placeholder="e.g. PE, FA, CN (blank = all)",
                     )
                 hops_sl = gr.Slider(
                     0, 3, value=1, step=1, label="Expand neighbors (hops)",
@@ -209,7 +262,7 @@ def build_ui() -> gr.Blocks:
                 refresh_status_btn = gr.Button("↺ Refresh")
                 delete_source_tb = gr.Textbox(
                     show_label=False,
-                    placeholder="Source ID to delete (e.g. CFR-49)",
+                    placeholder="Source ID to delete (e.g. CFR-49 or TX-PE)",
                 )
                 delete_source_btn = gr.Button("🗑 Delete Source", variant="stop")
                 delete_status = gr.Markdown("")
@@ -226,6 +279,104 @@ def build_ui() -> gr.Blocks:
                     )
                     expand_btn = gr.Button("Expand Node", scale=1)
                     clear_graph_btn = gr.Button("✕ Clear Graph View", scale=1)
+                with gr.Accordion("Cases citing a provision (CourtListener)", open=False) as cases_acc:
+                    cases_msg = gr.Markdown(
+                        "Right-click a node and choose **List cases in the table below**. "
+                        "Only the provision's citation is sent to CourtListener."
+                    )
+                    with gr.Row():
+                        tx_only_cb = gr.Checkbox(label="Texas state courts only", value=False)
+                        whole_cb = gr.Checkbox(
+                            label="Whole section (ignore the subsection)", value=False)
+                        cases_max = gr.Slider(10, 200, value=25, step=5, label="Most cases to list")
+                    cases_df = gr.Dataframe(
+                        headers=_CASE_COLUMNS, datatype=["str", "markdown", "str", "str", "str"],
+                        interactive=False, wrap=True,
+                    )
+                    with gr.Accordion("Save cases to a folder for LexLocal", open=False):
+                        cases_pick = gr.CheckboxGroup(label="Cases", choices=[])
+                        save_folder_tb = gr.Textbox(
+                            label="Folder name", placeholder="Cases citing 35 USC 102")
+                        save_cases_btn = gr.Button("Download selected opinions")
+                        save_cases_log = gr.Textbox(label="Download log", lines=4, interactive=False)
+                with gr.Row(elem_id="lx-bridge"):
+                    case_id_tb = gr.Textbox(elem_id="lx-case-id", label="case id")
+                    case_go_btn = gr.Button("go", elem_id="lx-case-go")
+                _cases = gr.State([])
+
+        def show_cases(node_id, graph, tx_only, whole, limit):
+            """List cases that cite the right-clicked provision, newest first."""
+            nodes = {n["id"]: n for n in graph["nodes"]}
+            if node_id not in nodes:           # only provisions on screen are searched
+                return gr.update(), "That provision is no longer in the drawing.", \
+                    pd.DataFrame(columns=_CASE_COLUMNS), gr.update(choices=[], value=[]), []
+            cite = nodes[node_id].get("cite") or cite_for(node_id)
+            query = caselaw.query_for(cite, include_subsection=not whole)
+            if not query:
+                return gr.update(open=True), f"No case-law search is defined for {cite}.", \
+                    pd.DataFrame(columns=_CASE_COLUMNS), gr.update(choices=[], value=[]), []
+            web = caselaw.web_url(cite, not whole, bool(tx_only))
+            token = (load_settings().get("cl_api_token") or "").strip()
+            shown = f"**{cite}** · search sent: `{query}`"
+            if not token:
+                return gr.update(open=True), (
+                    f"{shown}\n\nCourtListener's search needs a free API token: add yours on "
+                    f"LexLocal's Settings tab. You can still [open the search on CourtListener]({web})."
+                ), pd.DataFrame(columns=_CASE_COLUMNS), gr.update(choices=[], value=[]), []
+            try:
+                data = search_opinions(
+                    query, token, semantic=False,
+                    court=caselaw.TEXAS_STATE_COURTS if tx_only else "",
+                    page_size=int(limit), order_by=caselaw.NEWEST_FIRST,
+                )
+            except Exception as exc:
+                return gr.update(open=True), f"{shown}\n\n✗ CourtListener search failed: {exc}", \
+                    pd.DataFrame(columns=_CASE_COLUMNS), gr.update(choices=[], value=[]), []
+            results = data["results"]
+            rows = []
+            for r in results:
+                name = _plain_text(r.get("caseName") or "Unknown").replace("[", "(").replace("]", ")")
+                path = r.get("absolute_url") or ""
+                link = f"[{name}]({CL_BASE}{path})" if path.startswith("/") else name
+                ops = r.get("opinions") or [{}]
+                rows.append([
+                    r.get("dateFiled", ""), link,
+                    _plain_text(r.get("court_citation_string") or r.get("court") or ""),
+                    ", ".join(_plain_text(c) for c in (r.get("citation") or [])),
+                    _plain_text(ops[0].get("snippet", ""))[:240],
+                ])
+            note = (
+                f"{shown}\n\n{data.get('count', len(results))} case(s) found, newest first; "
+                f"showing {len(results)}. A match is a lead to read, not proof that the case "
+                f"turns on the provision. [Open this search on CourtListener]({web})."
+            )
+            return (
+                gr.update(open=True), note,
+                pd.DataFrame(rows, columns=_CASE_COLUMNS),
+                gr.update(choices=make_checkbox_choices(results), value=[]), results,
+            )
+
+        case_go_btn.click(
+            show_cases, [case_id_tb, _graph, tx_only_cb, whole_cb, cases_max],
+            [cases_acc, cases_msg, cases_df, cases_pick, _cases],
+        ).then(None, None, None, js=REDRAW_TABLES_JS)
+
+        def save_cases(results, labels, folder_name):
+            if not labels:
+                return "Tick at least one case first."
+            token = (load_settings().get("cl_api_token") or "").strip()
+            name = re.sub(r"[^A-Za-z0-9._ -]", "_", folder_name or "").strip() or "LexGraph cases"
+            dest = DATA_DIR / "courtlistener_downloads" / name
+            log: list[str] = []
+            saved = download_opinions(results, labels, dest, token, progress_cb=log.append)
+            log.append(
+                f"{len(saved)} file(s) saved in {dest}. In LexLocal, add that folder as a "
+                "knowledge base to ask questions about them."
+            )
+            return "\n".join(log)
+
+        save_cases_btn.click(save_cases, [_cases, cases_pick, save_folder_tb], save_cases_log)
+        demo.load(None, None, None, js=_BRIDGE_JS)
 
         demo.load(
             lambda: header_html(
@@ -253,6 +404,8 @@ def build_ui() -> gr.Blocks:
 
             def job(log):
                 from graph.usc_ingestion import download_usc_title
+                for line in reload_notices(load_graph_registry(), usc_titles=titles):
+                    log(line)
                 for title in titles:
                     try:
                         download_usc_title(title, LADYBUG_DIR, log)
@@ -274,20 +427,74 @@ def build_ui() -> gr.Blocks:
 
             def job(log):
                 from graph.cfr_ingestion import download_cfr_parts
+                for line in reload_notices(
+                        load_graph_registry(), cfr_title=titles[0], cfr_parts=parts):
+                    log(line)
                 download_cfr_parts(titles[0], parts or None, LADYBUG_DIR, log)
+
+            yield from stream_job(job)
+
+        def tx_fn(codes_text):
+            codes = [c for c in re.split(r"[,\s]+", (codes_text or "").upper()) if c]
+            if not codes:
+                yield "⚠ Enter Texas code letters such as PE or FA, CN for the Constitution, or ALL."
+                return
+
+            def job(log):
+                from graph.tx_ingestion import download_texas
+                for line in reload_notices(
+                        load_graph_registry(),
+                        tx_codes=list(TEXAS_CODES) if codes == ["ALL"] else codes):
+                    log(line)
+                try:
+                    download_texas(None if codes == ["ALL"] else codes, LADYBUG_DIR, log)
+                except Exception as exc:
+                    log(f"✗ Texas load failed: {exc}")
 
             yield from stream_job(job)
 
         for button, fn, inputs in (
             (usc_btn, usc_fn, [usc_titles_tb]),
             (cfr_btn, cfr_fn, [cfr_title_tb, cfr_parts_tb]),
+            (tx_btn, tx_fn, [tx_codes_tb]),
         ):
             button.click(
                 fn, inputs=inputs, outputs=[ingest_log], concurrency_id="graph-write",
-            ).then(_status_frame, outputs=[status_df]).then(fn=None, js=REDRAW_TABLES_JS)
+            ).then(_status_frame, outputs=[status_df]).then(
+                _loaded_markdown, outputs=[loaded_md],
+            ).then(fn=None, js=REDRAW_TABLES_JS)
 
         # ── Search, expand and clear ──────────────────────────────────────
-        def search_fn(query, source, title_text, part_text, hops, graph, scope):
+        def show_limits(sources):
+            """Only the limit boxes of the chosen sources; all of them if none is."""
+            return [gr.update(visible=not sources or name in sources)
+                    for name in ("USC", "CFR", "TX")]
+
+        source_dd.change(
+            show_limits, inputs=[source_dd],
+            outputs=[usc_limits, cfr_limits, tx_limits],
+        )
+
+        def source_limits(usc_titles, cfr_titles, cfr_parts, tx_codes):
+            """The per-source limits the boxes describe, as search_provisions() takes."""
+            texas_ids = []
+            for letters in re.split(r"[,\s]+", (tx_codes or "").upper()):
+                if not letters:
+                    continue
+                if letters not in TEXAS_CODES:
+                    raise ValueError(
+                        f"'{letters}' is not a Texas code: choose from "
+                        + ", ".join(sorted(TEXAS_CODES)) + ".")
+                texas_ids.append(TEXAS_CODES[letters][0])
+            return {
+                "USC": {"titles": parse_numbers(usc_titles)},
+                "CFR": {"titles": parse_numbers(cfr_titles),
+                        "parts": parse_numbers(cfr_parts)},
+                "TX": {"titles": texas_ids},
+            }
+
+        def search_fn(query, source, usc_titles, cfr_titles, cfr_parts, tx_codes,
+                      hops, graph, scope):
             def nothing(message):
                 return (_results_frame([]), graph, _draw(graph, scope),
                         _title(graph, scope, message))
@@ -295,13 +502,12 @@ def build_ui() -> gr.Blocks:
             if not (query or "").strip():
                 return nothing("⚠ Enter a citation or keywords to search for.")
             try:
-                title_num = parse_numbers(title_text)
-                part_num = parse_numbers(part_text)
+                limits = source_limits(usc_titles, cfr_titles, cfr_parts, tx_codes)
+            except ValueError as exc:
+                return nothing(f"⚠ {exc}")
+            try:
                 matches = search_provisions(
-                    query, LADYBUG_DIR,
-                    source=None if source == "All Sources" else source,
-                    title_num=title_num[0] if title_num else None,
-                    part_num=part_num[0] if part_num else None,
+                    query, LADYBUG_DIR, source=source or None, limits=limits,
                 )
                 if not matches:
                     return nothing(
@@ -311,17 +517,18 @@ def build_ui() -> gr.Blocks:
                 found = get_neighbors(
                     [m["id"] for m in matches], LADYBUG_DIR, hops=int(hops),
                 )
-                merged, omitted = merge_graph(graph, found)
+                # A search replaces the view.  Only the research scope stays in it
+                kept = get_provisions(list(scope), LADYBUG_DIR)
+                merged, _ = merge_graph(found, {"nodes": kept, "edges": []})
                 merged = _with_links(merged)
             except Exception as exc:
                 return nothing(f"⚠ Search failed: {exc}")
             note = f"{len(matches)} match(es) for “{query.strip()}”."
-            if omitted:
-                note += f" {omitted} provision(s) did not fit; clear the view to see them."
             return (_results_frame(matches), merged, _draw(merged, scope),
                     _title(merged, scope, note))
 
-        _search_inputs = [search_tb, source_dd, title_filter_tb, part_filter_tb,
+        _search_inputs = [search_tb, source_dd, usc_title_filter_tb,
+                          cfr_title_filter_tb, cfr_part_filter_tb, tx_code_filter_tb,
                           hops_sl, _graph, _scope]
         _search_outputs = [results_df, _graph, graph_html, graph_title_md]
         for trigger in (search_btn.click, search_tb.submit):
@@ -458,7 +665,9 @@ def build_ui() -> gr.Blocks:
 
         # ── Graph status ──────────────────────────────────────────────────
         for trigger in (refresh_status_btn.click, demo.load):
-            trigger(_status_frame, outputs=[status_df]).then(fn=None, js=REDRAW_TABLES_JS)
+            trigger(_status_frame, outputs=[status_df]).then(
+                _loaded_markdown, outputs=[loaded_md],
+            ).then(fn=None, js=REDRAW_TABLES_JS)
 
         def delete_fn(key, scope):
             try:
@@ -481,7 +690,8 @@ def build_ui() -> gr.Blocks:
             outputs=[status_df, delete_status, _graph, graph_html, graph_title_md,
                      scope_df],
             concurrency_id="graph-write",
-        ).then(fn=None, js=REDRAW_TABLES_JS)
+        ).then(_loaded_markdown, outputs=[loaded_md]).then(
+            fn=None, js=REDRAW_TABLES_JS)
 
     return demo
 
