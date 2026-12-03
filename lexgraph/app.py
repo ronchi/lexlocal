@@ -11,6 +11,7 @@ This application is distributed under the MIT license.
 """
 
 import argparse
+import html
 import re
 import sys
 from pathlib import Path
@@ -20,7 +21,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import gradio as gr
 import pandas as pd
 
-from config import LADYBUG_DIR, LEGAL_SOURCES_DIR, PLANS_DIR, load_graph_registry
+from agents.courtlistener_agent import (
+    CL_BASE, download_opinions, make_checkbox_choices, search_opinions,
+)
+from config import (
+    DATA_DIR, LADYBUG_DIR, LEGAL_SOURCES_DIR, PLANS_DIR, load_graph_registry, load_settings,
+)
+from graph import caselaw
+from graph.citations import cite_for
 from graph.citations import PHMSA_PARTS
 from graph.loaded import loaded_summary, reload_notices
 from graph.texas import CODES as TEXAS_CODES
@@ -37,12 +45,33 @@ DEFAULT_PORT = 7861
 _RESULT_COLUMNS = ["✓", "ID", "Citation", "Title", "Source"]
 _SCOPE_COLUMNS = ["ID", "Citation", "Title"]
 _EMPTY_GRAPH = {"nodes": [], "edges": []}
+_CASE_COLUMNS = ["Filed", "Case", "Court", "Citations", "Excerpt"]
+# A right-click in the drawing posts the node's id here; these hidden boxes hand it to Python
+_BRIDGE_JS = """
+() => {
+  window.addEventListener("message", (ev) => {
+    const d = ev.data;
+    if (!d || d.lexgraph !== "cases" || typeof d.id !== "string") return;
+    const box = document.querySelector("#lx-case-id textarea, #lx-case-id input");
+    const go = document.querySelector("#lx-case-go");
+    if (!box || !go) return;
+    box.value = d.id;
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    setTimeout(() => go.click(), 150);
+  });
+}
+"""
 # Make the ✓ boxes visible and keep the table's cell menu from covering them
 _CSS = """
 footer { display: none !important; }
+#lx-bridge { display: none !important; }
 .lx-results input[type=checkbox] { border: 2px solid #4b5563 !important; }
 .lx-results .cell-menu-button { display: none !important; }
 """
+
+
+def _plain_text(text: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", str(text or ""))).strip()
 
 
 def _results_frame(matches: list[dict]) -> pd.DataFrame:
@@ -118,7 +147,7 @@ def _title(graph: dict, scope: list[str], note: str = "") -> str:
     text = (
         f"**{len(graph['nodes'])}** provision(s) shown (limit {MAX_VIEW_NODES}) · "
         f"**{len(shown & set(scope))}** of them in scope, drawn in red. "
-        "Double-click a node to open its official page."
+        "Double-click a node to open its official page; right-click for case law."
     )
     if any(e["label"] == "CONTAINS" for e in graph["edges"]):
         text += " Dashed lines join a provision to its subsections."
@@ -250,6 +279,104 @@ def build_ui() -> gr.Blocks:
                     )
                     expand_btn = gr.Button("Expand Node", scale=1)
                     clear_graph_btn = gr.Button("✕ Clear Graph View", scale=1)
+                with gr.Accordion("Cases citing a provision (CourtListener)", open=False) as cases_acc:
+                    cases_msg = gr.Markdown(
+                        "Right-click a node and choose **List cases in the table below**. "
+                        "Only the provision's citation is sent to CourtListener."
+                    )
+                    with gr.Row():
+                        tx_only_cb = gr.Checkbox(label="Texas state courts only", value=False)
+                        whole_cb = gr.Checkbox(
+                            label="Whole section (ignore the subsection)", value=False)
+                        cases_max = gr.Slider(10, 200, value=25, step=5, label="Most cases to list")
+                    cases_df = gr.Dataframe(
+                        headers=_CASE_COLUMNS, datatype=["str", "markdown", "str", "str", "str"],
+                        interactive=False, wrap=True,
+                    )
+                    with gr.Accordion("Save cases to a folder for LexLocal", open=False):
+                        cases_pick = gr.CheckboxGroup(label="Cases", choices=[])
+                        save_folder_tb = gr.Textbox(
+                            label="Folder name", placeholder="Cases citing 35 USC 102")
+                        save_cases_btn = gr.Button("Download selected opinions")
+                        save_cases_log = gr.Textbox(label="Download log", lines=4, interactive=False)
+                with gr.Row(elem_id="lx-bridge"):
+                    case_id_tb = gr.Textbox(elem_id="lx-case-id", label="case id")
+                    case_go_btn = gr.Button("go", elem_id="lx-case-go")
+                _cases = gr.State([])
+
+        def show_cases(node_id, graph, tx_only, whole, limit):
+            """List cases that cite the right-clicked provision, newest first."""
+            nodes = {n["id"]: n for n in graph["nodes"]}
+            if node_id not in nodes:           # only provisions on screen are searched
+                return gr.update(), "That provision is no longer in the drawing.", \
+                    pd.DataFrame(columns=_CASE_COLUMNS), gr.update(choices=[], value=[]), []
+            cite = nodes[node_id].get("cite") or cite_for(node_id)
+            query = caselaw.query_for(cite, include_subsection=not whole)
+            if not query:
+                return gr.update(open=True), f"No case-law search is defined for {cite}.", \
+                    pd.DataFrame(columns=_CASE_COLUMNS), gr.update(choices=[], value=[]), []
+            web = caselaw.web_url(cite, not whole, bool(tx_only))
+            token = (load_settings().get("cl_api_token") or "").strip()
+            shown = f"**{cite}** · search sent: `{query}`"
+            if not token:
+                return gr.update(open=True), (
+                    f"{shown}\n\nCourtListener's search needs a free API token: add yours on "
+                    f"LexLocal's Settings tab. You can still [open the search on CourtListener]({web})."
+                ), pd.DataFrame(columns=_CASE_COLUMNS), gr.update(choices=[], value=[]), []
+            try:
+                data = search_opinions(
+                    query, token, semantic=False,
+                    court=caselaw.TEXAS_STATE_COURTS if tx_only else "",
+                    page_size=int(limit), order_by=caselaw.NEWEST_FIRST,
+                )
+            except Exception as exc:
+                return gr.update(open=True), f"{shown}\n\n✗ CourtListener search failed: {exc}", \
+                    pd.DataFrame(columns=_CASE_COLUMNS), gr.update(choices=[], value=[]), []
+            results = data["results"]
+            rows = []
+            for r in results:
+                name = _plain_text(r.get("caseName") or "Unknown").replace("[", "(").replace("]", ")")
+                path = r.get("absolute_url") or ""
+                link = f"[{name}]({CL_BASE}{path})" if path.startswith("/") else name
+                ops = r.get("opinions") or [{}]
+                rows.append([
+                    r.get("dateFiled", ""), link,
+                    _plain_text(r.get("court_citation_string") or r.get("court") or ""),
+                    ", ".join(_plain_text(c) for c in (r.get("citation") or [])),
+                    _plain_text(ops[0].get("snippet", ""))[:240],
+                ])
+            note = (
+                f"{shown}\n\n{data.get('count', len(results))} case(s) found, newest first; "
+                f"showing {len(results)}. A match is a lead to read, not proof that the case "
+                f"turns on the provision. [Open this search on CourtListener]({web})."
+            )
+            return (
+                gr.update(open=True), note,
+                pd.DataFrame(rows, columns=_CASE_COLUMNS),
+                gr.update(choices=make_checkbox_choices(results), value=[]), results,
+            )
+
+        case_go_btn.click(
+            show_cases, [case_id_tb, _graph, tx_only_cb, whole_cb, cases_max],
+            [cases_acc, cases_msg, cases_df, cases_pick, _cases],
+        ).then(None, None, None, js=REDRAW_TABLES_JS)
+
+        def save_cases(results, labels, folder_name):
+            if not labels:
+                return "Tick at least one case first."
+            token = (load_settings().get("cl_api_token") or "").strip()
+            name = re.sub(r"[^A-Za-z0-9._ -]", "_", folder_name or "").strip() or "LexGraph cases"
+            dest = DATA_DIR / "courtlistener_downloads" / name
+            log: list[str] = []
+            saved = download_opinions(results, labels, dest, token, progress_cb=log.append)
+            log.append(
+                f"{len(saved)} file(s) saved in {dest}. In LexLocal, add that folder as a "
+                "knowledge base to ask questions about them."
+            )
+            return "\n".join(log)
+
+        save_cases_btn.click(save_cases, [_cases, cases_pick, save_folder_tb], save_cases_log)
+        demo.load(None, None, None, js=_BRIDGE_JS)
 
         demo.load(
             lambda: header_html(

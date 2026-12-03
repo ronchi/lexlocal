@@ -12,6 +12,7 @@ import re
 
 from pyvis.network import Network
 
+from graph import caselaw
 from graph.citations import case_url, current_url
 
 # The most provisions any one drawing shows
@@ -89,6 +90,70 @@ network.on("doubleClick", function (event) {
 """
 
 
+# Right-clicking a node offers a CourtListener search for the provision (newest
+# first) in a new tab, and asks the page below the drawing to list the cases.
+_CONTEXT_SCRIPT = """
+<script>
+(function () {
+  var menu = document.createElement("div");
+  menu.style.cssText = "position:fixed;display:none;z-index:99;background:#fff;color:#111;" +
+    "border:1px solid #9ca3af;border-radius:6px;box-shadow:0 4px 12px rgba(0,0,0,.25);" +
+    "font:13px sans-serif;min-width:260px;padding:4px 0";
+  document.body.appendChild(menu);
+  function hide() { menu.style.display = "none"; }
+  function item(label, href, onclick) {
+    var a = document.createElement(href ? "a" : "div");
+    a.textContent = label;
+    a.style.cssText = "display:block;padding:6px 14px;cursor:pointer;color:#111;text-decoration:none";
+    a.onmouseover = function () { a.style.background = "#e5e7eb"; };
+    a.onmouseout = function () { a.style.background = ""; };
+    if (href) { a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer"; }
+    a.addEventListener("click", function () { if (onclick) onclick(); hide(); });
+    menu.appendChild(a);
+  }
+  network.on("oncontext", function (params) {
+    params.event.preventDefault();
+    var id = network.getNodeAt(params.pointer.DOM);
+    var info = id === undefined ? null : window.lxCase[String(id)];
+    hide();
+    if (!info) return;
+    network.selectNodes([id]);
+    menu.innerHTML = "";
+    var head = document.createElement("div");
+    head.textContent = info.cite;
+    head.style.cssText = "padding:4px 14px 6px;font-weight:600;border-bottom:1px solid #e5e7eb";
+    menu.appendChild(head);
+    item("Search CourtListener, newest first (new tab)", info.url);
+    if (info.texasUrl) item("…Texas state courts only (new tab)", info.texasUrl);
+    item("List cases in the table below", null, function () {
+      window.parent.postMessage({lexgraph: "cases", id: String(id)}, "*");
+    });
+    var e = params.event.srcEvent || params.event;
+    menu.style.display = "block";
+    menu.style.left = Math.min(e.clientX, window.innerWidth - 280) + "px";
+    menu.style.top = Math.min(e.clientY, window.innerHeight - 140) + "px";
+  });
+  document.addEventListener("click", function (ev) { if (!menu.contains(ev.target)) hide(); });
+  document.addEventListener("keydown", function (ev) { if (ev.key === "Escape") hide(); });
+})();
+</script>
+"""
+
+
+def _case_links(graph: dict) -> dict:
+    """Per provision: its citation and the CourtListener searches for it."""
+    out = {}
+    for n in graph["nodes"]:
+        cite = n.get("cite") or ""
+        url = caselaw.web_url(cite)
+        if url:
+            out[n["id"]] = {
+                "cite": cite, "url": url,
+                "texasUrl": caselaw.web_url(cite, texas_state_only=True) if caselaw.is_texas(cite) else "",
+            }
+    return out
+
+
 def _script_json(value) -> str:
     """A value that can be written inside a <script> element."""
     return json.dumps(value).replace("<", "\\u003c")
@@ -142,7 +207,9 @@ def build_page(graph: dict, highlight_ids: set[str], height: str, title: str = "
     urls = {i: url for i, url in links.items() if url.startswith("https://")}
     page = _finish_page(net).replace(
         "</body>",
-        f"<script>window.lxUrls = {_script_json(urls)};</script>{_OPEN_SCRIPT}</body>",
+        f"<script>window.lxUrls = {_script_json(urls)};</script>"
+        f"<script>window.lxCase = {_script_json(_case_links(graph))};</script>"
+        f"{_OPEN_SCRIPT}{_CONTEXT_SCRIPT}</body>",
     )
     if title:
         page = page.replace(
