@@ -115,6 +115,25 @@ def current_url(url: str) -> str:
 
 
 @functools.lru_cache(maxsize=1)
+def _uncovered_reporters() -> set[str]:
+    """
+    Reporters that CourtListener cannot resolve a citation in: Westlaw and
+    LEXIS database numbers, BNA reporters (such as U.S.P.Q.) and the Patent
+    Office's Official Gazette.  Ids in the "F3D" form.
+    """
+    import reporters_db
+
+    found: set[str] = set()
+    for reporters in reporters_db.REPORTERS.values():
+        for reporter in reporters:
+            for edition in reporter["editions"]:
+                if reporter["cite_type"] in ("specialty_west", "specialty_lexis") \
+                        or "(BNA)" in edition or edition == "O.G.":
+                    found.add(re.sub(r"[^A-Za-z0-9]", "", edition).upper())
+    return found
+
+
+@functools.lru_cache(maxsize=1)
 def _reporter_names() -> dict[str, str]:
     """Reporter abbreviations as printed ("F.3d"), by id form ("F3D")."""
     import reporters_db  # the reporter list eyecite reads citations with
@@ -142,6 +161,23 @@ def case_url(case_id: str) -> str:
         return ""
     return "https://www.courtlistener.com/c/{}/{}/{}/".format(
         quote(reporter, safe="."), m.group(2), m.group(3))
+
+
+def case_link(case_id: str) -> str:
+    """
+    A link for a cited case: CourtListener for the reporters it covers, and a
+    Google Scholar case-law search for the exact citation for Westlaw, LEXIS,
+    BNA and Official Gazette citations, which CourtListener does not hold.
+    Nothing is looked up.
+    """
+    m = _CASE_ID_RE.fullmatch(case_id or "")
+    if not m or m.group(1) not in _uncovered_reporters():
+        return case_url(case_id)
+    reporter = _reporter_names().get(m.group(1), m.group(1))
+    if "(BNA)" in reporter:  # written "USPQ2d" in practice
+        reporter = re.sub(r"[.\s]", "", reporter.replace("(BNA)", ""))
+    query = f'"{m.group(2)} {reporter} {m.group(3)}"'
+    return "https://scholar.google.com/scholar?hl=en&as_sdt=2006&q=" + quote(query)
 
 
 def subsection_levels(text: str) -> list[str]:

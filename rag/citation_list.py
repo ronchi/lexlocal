@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from graph import texas
-from graph.citations import _reporter_names, case_url, cite_for, current_url, usc_url
+from graph.citations import _reporter_names, case_link, cite_for, current_url, usc_url
 
 KINDS = ("Constitutional provisions", "Statutes", "Regulations", "Cases", "Other")
 _CASE_RE = re.compile(r"^CASE-([A-Z0-9]+)-(\d+)-(\d+)$")
@@ -48,7 +48,7 @@ def describe(pid: str) -> dict:
         reporter = _reporter_names().get(m.group(1), m.group(1))
         return {"key": pid, "kind": "Cases", "levels": [],
                 "cite": f"{m.group(2)} {reporter} {m.group(3)}",
-                "url": case_url(pid), "sort": (reporter.lower(), int(m.group(2)),
+                "url": case_link(pid), "sort": (reporter.lower(), int(m.group(2)),
                                                int(m.group(3)))}
     if m := _USC_RE.match(pid):
         section, levels = _split_levels(m.group(2))

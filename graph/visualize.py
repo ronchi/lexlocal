@@ -13,7 +13,7 @@ import re
 from pyvis.network import Network
 
 from graph import caselaw
-from graph.citations import case_url, current_url
+from graph.citations import case_link, current_url
 
 # The most provisions any one drawing shows
 MAX_VIEW_NODES = 200
@@ -363,7 +363,7 @@ def render_kb_citation_map(
     urls: dict[str, str] = {}
     for position, pid in enumerate(shown):
         kind = _kind(pid)
-        link = case_url(pid) if kind == "CASE" else ""
+        link = case_link(pid) if kind == "CASE" else ""
         if link:
             urls[pid] = link
         net.add_node(

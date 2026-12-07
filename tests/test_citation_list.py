@@ -36,6 +36,15 @@ class Table(unittest.TestCase):
                       urls["49 C.F.R. § 192.611"])
         self.assertIn("Code=PE&Value=22.01", urls["Tex. Penal Code § 22.01"])
 
+    def test_citations_courtlistener_lacks_go_to_scholar(self):
+        from graph.citations import case_link
+        scholar = "https://scholar.google.com/scholar?hl=en&as_sdt=2006&q="
+        self.assertEqual(case_link("CASE-WL-1996-383927"), scholar + "%221996%20WL%20383927%22")
+        self.assertEqual(case_link("CASE-USPQ2DBNA-2023-1057"),
+                         scholar + "%222023%20USPQ2d%201057%22")
+        self.assertEqual(case_link("CASE-OG-116-1185"), scholar + "%22116%20O.G.%201185%22")
+        self.assertTrue(case_link("CASE-US-531-98").startswith("https://www.courtlistener.com/c/"))
+
     def test_html(self):
         page = render_table(self.rows)
         self.assertIn("Statutes (4)", page)
