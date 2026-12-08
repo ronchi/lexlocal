@@ -30,17 +30,58 @@ def _provision(row: list) -> dict:
     return {f: (value or "") for f, value in zip(_FIELDS, row)}
 
 
+def _limits_clause(
+    limits: dict[str, dict[str, list[int]]] | None,
+    source: str | list[str] | None,
+    params: dict,
+) -> str:
+    """
+    A condition that limits each source to its own titles and parts, or "" if no
+    source in play is limited.  Sources without limits stay whole, and so does
+    every source not named in *limits* when no sources are chosen.
+    """
+    chosen = [source] if isinstance(source, str) else list(source or [])
+    limited = {
+        name: {k: [int(n) for n in v] for k, v in spec.items() if v}
+        for name, spec in (limits or {}).items()
+        if (not chosen or name in chosen) and any(spec.get(k) for k in ("titles", "parts"))
+    }
+    if not limited:
+        return ""
+    alternatives = []
+    for i, (name, spec) in enumerate(limited.items()):
+        params[f"lim_source{i}"] = name
+        parts = [f"p.source = $lim_source{i}"]
+        for key, column in (("titles", "title_num"), ("parts", "part_num")):
+            if spec.get(key):
+                params[f"lim_{key}{i}"] = spec[key]
+                parts.append(f"p.{column} IN $lim_{key}{i}")
+        alternatives.append("(" + " AND ".join(parts) + ")")
+    params["lim_names"] = list(limited)
+    # Whole sources: those chosen without limits, or every other one if none chosen
+    if chosen:
+        params["lim_whole"] = [s for s in chosen if s not in limited]
+        alternatives.append("p.source IN $lim_whole")
+    else:
+        alternatives.append("NOT p.source IN $lim_names")
+    return "(" + " OR ".join(alternatives) + ")"
+
+
 def search_provisions(
     query_text: str,
     db_path: str,
-    source: str | None = None,      # "USC" | "CFR" | None for both
+    source: str | list[str] | None = None,  # "USC", "CFR", "TX", several, or None for all
     title_num: int | None = None,
     part_num: int | None = None,
     limit: int = 50,
     allowed: list[str] | None = None,
+    limits: dict[str, dict[str, list[int]]] | None = None,
 ) -> list[dict]:
     """
-    Search citations, headings and defined terms.  Results are ordered:
+    Search citations, headings and defined terms.  *limits* narrows individual
+    sources: {"CFR": {"titles": [49], "parts": [192, 195]}, "USC": {"titles":
+    [35]}}.  A source that is not named there, or is named with nothing in it, is
+    searched whole.  Results are ordered:
     provisions cited in the query, then those whose citation or heading contains
     the whole query, then those matching its keywords, with sections ahead of
     subsections.  When *allowed* is given, only those provision ids are searched.
@@ -51,8 +92,10 @@ def search_provisions(
 
     filters, base = [], {}
     if source:
-        filters.append("p.source = $source")
-        base["source"] = source
+        filters.append("p.source IN $sources")
+        base["sources"] = [source] if isinstance(source, str) else list(source)
+    if clause := _limits_clause(limits, source, base):
+        filters.append(clause)
     if title_num is not None:
         filters.append("p.title_num = $title_num")
         base["title_num"] = int(title_num)

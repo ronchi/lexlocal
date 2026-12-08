@@ -244,12 +244,9 @@ from graph.availability import graph_available
 from graph.lexlocal_query import get_edges, get_neighborhood, lookup_provisions
 from graph.query import get_provisions
 from graph.scope import ScopeError, load_scope, save_scope
-from graph.visualize import (
-    render_kb_citation_map,
-    render_provenance_map,
-    render_superposition,
-)
+from graph.visualize import render_provenance_map
 from rag.citation_index import build_kb_citation_index, untagged_kbs
+from rag.citation_list import build_table, render_table
 from rag.citations import drop_subsections
 from agents.mind_map import (
     PlanError,
@@ -311,7 +308,7 @@ _FILE_TYPES = [
     ("Excel (.xlsx)", ".xlsx"),
     ("OpenDocument (.odt)", ".odt"),
     ("Text (.txt)", ".txt"),
-    ("Statute XML (usc_title_*.xml, cfr_title_*.xml)", ".xml"),
+    ("Statute XML (usc_title_*, cfr_title_*, tx_code_*)", ".xml"),
 ]
 _DEFAULT_FILE_TYPES = [".pdf", ".docx", ".md", ".txt", ".xml"]
 
@@ -325,7 +322,6 @@ _NO_PROVENANCE = (
     "<p style='color:#888;padding:1em'>Run a prompt to see provenance.</p>"
 )
 _PROVENANCE_COLUMNS = ["ID", "Citation", "Title", "Source"]
-_NO_GRAPH_MESSAGE = "LexGraph not available — showing KB citations only."
 # Gradio's "hidden" keeps a panel on the page while not showing it.  With
 # visible=False, a panel holding a table can fail to appear when revealed.
 _HIDDEN = "hidden"
@@ -374,67 +370,41 @@ def _note_html(text: str) -> str:
 def on_kb_selected(kb_names: list[str], hops: int):
     """
     Called when the knowledge-base selection or the hop slider changes.  Builds
-    the citation index, draws the KB Citation Map and, if LexGraph has loaded
-    anything, draws the knowledge base over its neighbourhood in the graph.
+    the citation index and the alphabetical list of the authorities cited in the
+    selected knowledge bases and, if LexGraph has loaded anything, finds their
+    neighbourhood in the graph for the Response Provenance map.
 
-    Returns (citation index, provision ids, neighbourhood, citation map,
-    superposition, status).
+    Returns (citation index, provision ids, neighbourhood, authorities list,
+    status).
     """
     if not kb_names:
         return (
             {}, [], _empty_neighborhood(),
             _note_html("Select KB(s) above to populate."),
-            _note_html("Select a KB above."),
-            "Select a knowledge base to generate citation maps.",
+            "Select a knowledge base to list the authorities it cites.",
         )
     try:
         index = build_kb_citation_index(kb_names, LANCEDB_DIR)
         untagged = untagged_kbs(kb_names, LANCEDB_DIR)
     except Exception as exc:
         message = f"Could not read the knowledge bases: {exc}"
-        return (
-            {}, [], _empty_neighborhood(), _note_html(message),
-            _note_html(message), f"⚠ {message}",
-        )
+        return ({}, [], _empty_neighborhood(), _note_html(message), f"⚠ {message}")
     provision_ids = list(index)  # most cited first
-    citation_map = render_kb_citation_map(provision_ids, kb_names)
+    rows = build_table(index)
+    authorities = render_table(rows)
     neighborhood = _empty_neighborhood()
-    status = f"KB: {len(provision_ids):,} citations found."
-
-    if not graph_available(LADYBUG_DIR):
-        superposition = _note_html(_NO_GRAPH_MESSAGE)
-        status += f" {_NO_GRAPH_MESSAGE}"
-    elif not provision_ids:
-        superposition = _note_html("No citations found — try re-indexing citations.")
-        status = "No citations found. Try Re-index Citations."
-    else:
+    status = f"{len(rows):,} authorities cited." if rows else (
+        "No citations found. Try Re-index Citations.")
+    if provision_ids and graph_available(LADYBUG_DIR):
         neighborhood = get_neighborhood(provision_ids, LADYBUG_DIR, hops=int(hops))
         if neighborhood["error"]:
-            message = f"Could not read the legal graph: {neighborhood['error']}"
-            superposition = _note_html(message)
-            status += f" ⚠ {message}"
-        else:
-            superposition = render_superposition(
-                neighborhood["seed_nodes"], neighborhood["neighbor_nodes"],
-                neighborhood["edges"], kb_names, int(hops),
-                neighborhood["truncated"],
-            )
-            status += (
-                f" LexGraph: {neighborhood['seed_total']:,} matched, "
-                f"{neighborhood['neighbor_total']:,} nearby (gap) provisions at "
-                f"{int(hops)} hop(s)."
-            )
-            if neighborhood["truncated"]:
-                status += (
-                    " ⚠ Node cap reached — only part is drawn; reduce hops or "
-                    "narrow the KB selection."
-                )
+            neighborhood = _empty_neighborhood()
     if untagged:
         status += (
             f"\n\n⚠ Not yet tagged with citations: {', '.join(untagged)}. Use "
             "**Re-index Citations** to include them."
         )
-    return index, provision_ids, neighborhood, citation_map, superposition, status
+    return index, provision_ids, neighborhood, authorities, status
 
 
 def on_reindex_citations(kb_names: list[str]):
@@ -1150,7 +1120,7 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                     )
                     hop_slider = gr.Slider(
                         minimum=1, maximum=3, value=1, step=1,
-                        label="Neighbor hops (LexGraph superposition depth)",
+                        label="Neighbor hops (Response Provenance depth)",
                         info="1 = direct neighbors only. 2–3 = broader context, slower.",
                     )
                     reindex_citations_btn = gr.Button(
@@ -1167,19 +1137,14 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
 
                 with gr.Column(scale=3):
                     chat_scope_md = gr.Markdown("")
-                    with gr.Accordion("📊 Knowledge Base Graph", open=False):
+                    with gr.Accordion("📚 Authorities Cited in the Selected KBs",
+                                      open=False):
                         graph_status_md = gr.Markdown(
-                            "Select a knowledge base to generate citation maps."
+                            "Select a knowledge base to list the authorities it cites."
                         )
-                        with gr.Tabs():
-                            with gr.Tab("KB Citations"):
-                                kb_citation_html = gr.HTML(
-                                    _note_html("Select KB(s) above to populate.")
-                                )
-                            with gr.Tab("KB ↔ LexGraph"):
-                                superposition_html = gr.HTML(
-                                    _note_html("Requires LexGraph data directory.")
-                                )
+                        kb_citation_html = gr.HTML(
+                            _note_html("Select KB(s) above to populate.")
+                        )
                     chatbot = gr.Chatbot(
                         label="Legal Assistant",
                         height=540,
@@ -1977,7 +1942,7 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
             fn=on_kb_selected,
             inputs=[kb_checkboxes, hop_slider],
             outputs=[kb_citation_index, kb_provision_ids, kb_neighborhood,
-                     kb_citation_html, superposition_html, graph_status_md],
+                     kb_citation_html, graph_status_md],
         )
         kb_checkboxes.change(**_graph_io, trigger_mode="always_last")
         hop_slider.release(**_graph_io, trigger_mode="always_last")

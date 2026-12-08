@@ -44,6 +44,8 @@ def search_opinions(
     filed_after: str = "",
     filed_before: str = "",
     page_size: int = 20,
+    order_by: str = "score desc",
+    timeout: float | None = None,
 ) -> dict:
     """
     Search CourtListener for court opinions, with automatic pagination.
@@ -61,6 +63,10 @@ def search_opinions(
     filed_after : Lower date bound (YYYY-MM-DD).
     filed_before: Upper date bound (YYYY-MM-DD).
     page_size   : Maximum total results (up to 1000); pages fetched automatically.
+    timeout     : Seconds to wait for each request (default 60).  CourtListener can
+                  take over a minute to count a very common citation.
+    order_by    : Sort for a query search: "score desc" (default) or "dateFiled desc"
+                  for newest first.  Ignored when browsing without a query.
 
     Returns
     -------
@@ -74,14 +80,14 @@ def search_opinions(
         headers["Authorization"] = f"Token {api_token.strip()}"
 
     with httpx.Client(
-        timeout=_SEARCH_TIMEOUT,
+        timeout=timeout or _SEARCH_TIMEOUT,
         follow_redirects=True,
         headers=headers,
     ) as client:
         if has_query:
             return _search_endpoint(
                 client, query.strip(), semantic,
-                court, filed_after, filed_before, page_size,
+                court, filed_after, filed_before, page_size, order_by,
             )
         else:
             return _clusters_endpoint(
@@ -144,12 +150,13 @@ def _search_endpoint(
     filed_after: str,
     filed_before: str,
     page_size: int,
+    order_by: str = "score desc",
 ) -> dict:
     """Full-text search via /api/rest/v4/search/ (requires a query term)."""
     params: dict[str, Any] = {
         "q":         query,
         "type":      "o",
-        "order_by":  "score desc",
+        "order_by":  order_by,
         "highlight": "on",
         "page_size": min(_PER_PAGE, page_size),
     }

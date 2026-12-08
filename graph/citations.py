@@ -17,6 +17,8 @@ import functools
 import re
 from urllib.parse import quote
 
+from graph import texas
+
 _DASHES = str.maketrans({c: "-" for c in "‐‑‒–—−"})
 
 # 26 U.S.C. § 501   /   49 U.S.C. 60101   /   26 U.S.C. §§ 501
@@ -113,6 +115,25 @@ def current_url(url: str) -> str:
 
 
 @functools.lru_cache(maxsize=1)
+def _uncovered_reporters() -> set[str]:
+    """
+    Reporters that CourtListener cannot resolve a citation in: Westlaw and
+    LEXIS database numbers, BNA reporters (such as U.S.P.Q.) and the Patent
+    Office's Official Gazette.  Ids in the "F3D" form.
+    """
+    import reporters_db
+
+    found: set[str] = set()
+    for reporters in reporters_db.REPORTERS.values():
+        for reporter in reporters:
+            for edition in reporter["editions"]:
+                if reporter["cite_type"] in ("specialty_west", "specialty_lexis") \
+                        or "(BNA)" in edition or edition == "O.G.":
+                    found.add(re.sub(r"[^A-Za-z0-9]", "", edition).upper())
+    return found
+
+
+@functools.lru_cache(maxsize=1)
 def _reporter_names() -> dict[str, str]:
     """Reporter abbreviations as printed ("F.3d"), by id form ("F3D")."""
     import reporters_db  # the reporter list eyecite reads citations with
@@ -142,6 +163,23 @@ def case_url(case_id: str) -> str:
         quote(reporter, safe="."), m.group(2), m.group(3))
 
 
+def case_link(case_id: str) -> str:
+    """
+    A link for a cited case: CourtListener for the reporters it covers, and a
+    Google Scholar case-law search for the exact citation for Westlaw, LEXIS,
+    BNA and Official Gazette citations, which CourtListener does not hold.
+    Nothing is looked up.
+    """
+    m = _CASE_ID_RE.fullmatch(case_id or "")
+    if not m or m.group(1) not in _uncovered_reporters():
+        return case_url(case_id)
+    reporter = _reporter_names().get(m.group(1), m.group(1))
+    if "(BNA)" in reporter:  # written "USPQ2d" in practice
+        reporter = re.sub(r"[.\s]", "", reporter.replace("(BNA)", ""))
+    query = f'"{m.group(2)} {reporter} {m.group(3)}"'
+    return "https://scholar.google.com/scholar?hl=en&as_sdt=2006&q=" + quote(query)
+
+
 def subsection_levels(text: str) -> list[str]:
     """The levels of "(a)(1)" at the start of *text*; a year is not a level."""
     m = _SUBSECTIONS_RE.match(text or "")
@@ -166,6 +204,8 @@ def subsection_cite(section_cite: str, levels: list[str]) -> str:
 
 def source_key(node_id: str) -> str:
     """The loaded source a provision belongs to, named as in the graph registry."""
+    if key := texas.source_key(node_id):
+        return key
     if m := _USC_ID_RE.match(node_id):
         return f"USC-{m.group(1)}"
     if m := _CFR_ID_RE.match(node_id):
@@ -175,6 +215,8 @@ def source_key(node_id: str) -> str:
 
 def cite_for(node_id: str) -> str:
     """The printed citation for a provision id."""
+    if node_id.startswith("TX-") and (cite := texas.cite_for(node_id)):
+        return cite
     if m := _USC_ID_RE.match(node_id):
         return f"{m.group(1)} U.S.C. § {m.group(2)}"
     if m := _CFR_ID_RE.match(node_id):
@@ -228,6 +270,9 @@ def subsection_citations(text: str, **kwargs) -> list[tuple[int, str, str]]:
             levels = subsection_levels(
                 inside.group(0) if inside else text[end:end + 40])
         found.append((start, with_subsections(section_id, levels), section_id))
+    for start, _, texas_id, levels in texas.locate(text.replace("’", "'")):
+        found.append((start, with_subsections(texas_id, levels), texas_id))
+    found.sort(key=lambda item: item[0])
     return found
 
 
