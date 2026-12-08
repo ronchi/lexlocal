@@ -19,7 +19,9 @@ from lxml import etree
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 from config import LEGAL_SOURCES_DIR
-from graph.citations import normalise, provision_id, subsection_cite, with_subsections
+from graph.citations import (
+    normalise, provision_id, subsection_cite, usc_url, with_subsections,
+)
 from graph.store import record_source, store_provisions
 
 USC_BASE = "https://uscode.house.gov/"
@@ -227,10 +229,7 @@ def parse_uslm(xml_bytes: bytes, title_num: int) -> list[dict]:
             "title": title or f"Section {number}",
             "body": body,
             "source": "USC",
-            "url": (
-                f"{USC_BASE}view.xhtml?req=granuleid:USC-prelim-title{title_num}"
-                f"-section{number}&num=0&edition=prelim"
-            ),
+            "url": usc_url(title_num, number),
             "type": "usc",
             "refs": refs,
             "subsections": _subsections(section, identifier, number, title_num),

@@ -53,7 +53,7 @@ LexLocal gives attorneys a private research assistant that can:
 - A second application for loading and browsing the statute and regulation graph: `uv run lexgraph/app.py`, then open **http://localhost:7861**.
 - Load United States Code titles and CFR parts (with a one-click PHMSA preset for 49 CFR 191–199).
 - Search by citation or keyword, expand a provision's links, and tick the provisions that make up a **research scope**. Export it as a file for LexLocal.
-- The graph holds each section **and each of its subsections**, at every level, under ids such as `USC-35-102` and `USC-35-102-b-1`. A citation to a subsection links to both the section and the subsection. Search for `35 U.S.C. 102(b)(1)` to find one, and use **Expand Node** to open the subsections below a provision. The box beside that button takes a citation (`49 CFR 192.611(a)`) or an ID (`CFR-49-192-611-a`); keywords go in **Search & Filter**. Dashed lines in a drawing join a provision to its subsections; following them does not count as a hop.
+- The graph holds each section **and each of its subsections**, at every level, under ids such as `USC-35-102` and `USC-35-102-b-1`. A citation to a subsection links to both the section and the subsection. Search for `35 U.S.C. 102(b)(1)` to find one, and use **Expand Node** to open the subsections below a provision. The box beside that button takes a citation (`49 CFR 192.611(a)`) or an ID (`CFR-49-192-611-a`); keywords go in **Search & Filter**. **Double-click a node** to open its page on uscode.house.gov or ecfr.gov in a new browser tab (a subsection opens its section's page; incorporated standards have no link). Dashed lines in a drawing join a provision to its subsections; following them does not count as a hop.
 - Sources loaded before subsections were added hold whole sections only. **Load them again** to add the subsections.
 - The graph holds **citations, headings and links only, never statutory text**. LexGraph saves each download's XML in `data/legal_sources/`. For the assistant to read the law, add that folder as a knowledge base in LexLocal with the **Statute XML** file type.
 - Keyword search looks at citations, headings and defined terms, not the body of a section.
@@ -71,7 +71,7 @@ LexLocal gives attorneys a private research assistant that can:
 - Each chunk is tagged with the cases, statutes and regulations it cites, using [eyecite](https://github.com/freelawproject/eyecite) together with LexLocal's own statute and regulation patterns. A cited subsection is tagged as written (`USC-35-102-a`) and as its whole section (`USC-35-102`). The legal graph holds both.
 - **Re-index Citations** on the Chat tab tags knowledge bases that are already indexed, without re-embedding. A large knowledge base takes a minute or two. LanceDB keeps the previous version of each table, so expect its folder to grow.
 - Open **Knowledge Base Graph** on the Chat tab after selecting knowledge bases:
-  - **KB Citations** shows what the selection cites. It does not need LexGraph.
+  - **KB Citations** shows what the selection cites. It does not need LexGraph. **Double-click a case** to open it on CourtListener in a new browser tab. The link is built from the citation and nothing is looked up, so a citation that CourtListener cannot match opens its search or candidate page instead. A case whose reporter is not recognised has no link.
   - **KB ↔ LexGraph** shows which of those provisions LexGraph holds (blue) and which linked provisions the selection lacks (orange), 1–3 links out. Only whole sections and incorporated standards are shown in orange.
 - After a chat answer, **Response Provenance** shows in red the provisions that the retrieved passages are the text of or cite, plus any found by searching the legal graph. It lists them in a table and can save the statutes and regulations as a scope file for LexGraph. "Consulted" does not mean the answer relied on each one.
 - A drawing shows at most 200 provisions: the most cited first.
@@ -336,7 +336,8 @@ Full documentation is in the `docs/` folder:
 - **No cloud accounts required.** The only optional external service is the CourtListener API, which is a public legal database — no client document content is sent to it.
 - **No telemetry.** The application does not call home or collect usage data.
 - Documents, embeddings, settings, and knowledge bases are stored in the `data/` directory within the application folder.
-- LexGraph contacts `uscode.house.gov` and `ecfr.gov` only when you load sources.
+- Double-clicking a case in a citation map opens `courtlistener.com` in your browser; LexLocal itself sends nothing to it.
+- LexGraph contacts `uscode.house.gov` and `ecfr.gov` only when you load sources. Double-clicking a node opens that provision's page there in your browser.
 - To back up, copy `data/lancedb/` (document index) and `data/ladybug_graph/` (legal graph).
 
 ---
