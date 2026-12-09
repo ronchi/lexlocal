@@ -890,6 +890,9 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                     gx_search_btn = gr.Button("🔎 Search")
                     gx_start = gr.Dropdown(
                         choices=[], value=[], multiselect=True,
+                        # The browser can send None while the choices are being
+                        # replaced; without this Gradio rejects the event.
+                        allow_custom_value=True,
                         label="Start from (pick one or more)",
                     )
                     gr.Markdown("### 2 — Focus")
