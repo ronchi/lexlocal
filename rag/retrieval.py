@@ -86,11 +86,24 @@ def _search(
     return all_nodes
 
 
+def _web_address(kb_name: str, filename: str) -> str:
+    """The address of a page saved from a website, so answers cite the page."""
+    if not filename.startswith("websites/"):
+        return ""
+    from config import load_registry
+    from rag.websites import page_url
+
+    folder = load_registry().get(kb_name, {}).get("folder")
+    return page_url(folder, filename) if folder else ""
+
+
 def _format(nodes: list) -> str:
     sections = []
     for i, node in enumerate(nodes, 1):
         kb = node.node.metadata.get("kb_name", "unknown")
         source = node.node.metadata.get("filename", "unknown")
+        if url := _web_address(kb, source):
+            source = url
         score = node.score or 0.0
         text = node.node.text.strip()
         pid = node.node.metadata.get("provision_id")

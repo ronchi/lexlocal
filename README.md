@@ -41,6 +41,7 @@ LexLocal gives attorneys a private research assistant that can:
 - Incremental re-indexing: only new or changed files are processed on subsequent runs.
 - Rename knowledge bases without re-indexing — existing embeddings are preserved.
 - Delete knowledge bases without affecting the original documents.
+- **Trusted websites.** Under **🌐 Trusted Websites** (Knowledge Bases tab, below Modify), add a website to the selected knowledge base: a start address, an optional path to stay under (by default the start page's folder), a page limit and whether to include linked PDFs. LexLocal follows links on the same site and under that path only, honours the site's `robots.txt`, waits a second between requests, and saves each page as Markdown (menus, headers and footers removed) and each PDF as itself in `websites/<host>/` inside the KB's folder. The pages are then indexed like any other document, so questions are answered from the local copy and nothing about them leaves your machine; answers cite each page's web address. **↻ Refresh Saved Websites** fetches them again, and only changed pages are re-indexed. Sites that build their pages with JavaScript or need a login cannot be fetched this way, and you should check that a site's terms allow copying.
 
 ### 💬 Chat (RAG Agent)
 - Conversational interface with full session memory — follow-up questions build naturally on prior context.
@@ -118,6 +119,7 @@ LexLocal gives attorneys a private research assistant that can:
 ### ⏰ Automatic Updates
 - Schedule recurring **KB re-index** jobs to pick up new documents added to a folder.
 - Schedule recurring **CourtListener fetch + ingest** jobs to pull the latest opinions on a topic or from a court.
+- Schedule recurring **Refresh Websites + Re-index KB** jobs to keep a knowledge base's trusted websites current.
 - Dynamic date windows for CourtListener jobs (e.g., "last 7 days") — the job stays accurate indefinitely without manual updates.
 - Three schedule types: daily at a time, weekly on a day/time, or every N hours.
 - Run any job immediately on demand.
