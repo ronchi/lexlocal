@@ -5,6 +5,7 @@ Jobs are persisted to data/scheduled_jobs.json and executed by a single
 daemon thread that wakes up every 60 seconds.  Two job types are supported:
 
   reindex_kb       — incremental (or full) re-index of a knowledge base.
+  refresh_websites — fetch a KB's saved websites again, then re-index it.
   cl_fetch_ingest  — CourtListener search → download → ingest into a KB.
                      The date window is computed dynamically at run time
                      ("opinions issued in the last N days") so the same
@@ -234,6 +235,8 @@ def run_job(job: dict, cb: Callable[[str], None] | None = None) -> str:
             _exec_reindex(job, cb)
         elif jtype == "cl_fetch_ingest":
             _exec_cl_fetch(job, cb)
+        elif jtype == "refresh_websites":
+            _exec_refresh_websites(job, cb)
         else:
             _log(f"⚠ Unknown job type '{jtype}'.", cb)
             return "error: unknown type"
@@ -268,6 +271,19 @@ def _exec_reindex(job: dict, cb: Callable | None) -> None:
         force_full=force_full,
         extensions=registry[kb_name].get("extensions"),
     )
+
+
+def _exec_refresh_websites(job: dict, cb: Callable | None) -> None:
+    """Fetch the websites saved in a knowledge base again, then re-index it."""
+    from rag.websites import refresh_sites
+    _, _, load_registry, _ = _cfg()
+
+    folder = load_registry().get(job.get("kb_name", ""), {}).get("folder")
+    if not folder:
+        raise ValueError(f"KB '{job.get('kb_name', '')}' not found in registry.")
+    if not refresh_sites(folder, lambda m: _log(m, cb)):
+        _log("No websites saved in this knowledge base.", cb)
+    _exec_reindex({**job, "force_full": False}, cb)
 
 
 def _exec_cl_fetch(job: dict, cb: Callable | None) -> None:

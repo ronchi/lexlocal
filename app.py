@@ -816,6 +816,43 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                         elem_classes=["log-box"],
                     )
 
+                    gr.Markdown(
+                        "#### 🌐 Trusted Websites\n"
+                        "Add a website to the knowledge base selected above. Its "
+                        "pages (and linked PDFs) are saved in the KB's folder under "
+                        "`websites/` and indexed, so answers come from the local copy "
+                        "and cite each page's address. Only pages on the same site "
+                        "and under the path below are fetched, and the site's "
+                        "robots.txt is honoured. Check that the site's terms allow "
+                        "copying."
+                    )
+                    site_url_tb = gr.Textbox(
+                        label="Start address",
+                        placeholder="https://www.example.gov/guidance/",
+                    )
+                    with gr.Row():
+                        site_prefix_tb = gr.Textbox(
+                            label="Stay under path (optional)",
+                            placeholder="default: the start page's folder",
+                            scale=3,
+                        )
+                        site_max_nb = gr.Number(
+                            label="Page limit", value=100, minimum=1,
+                            maximum=5000, precision=0, scale=1,
+                        )
+                    site_pdf_chk = gr.Checkbox(label="Include linked PDFs", value=True)
+                    with gr.Row():
+                        site_fetch_btn = gr.Button(
+                            "🌐 Fetch & Index Website", variant="primary", scale=2)
+                        site_refresh_btn = gr.Button(
+                            "↻ Refresh Saved Websites", variant="secondary", scale=2)
+                        site_stop_btn = gr.Button("⏹ Stop", variant="stop", scale=1)
+                    site_list_md = gr.Markdown("")
+                    site_log = gr.Textbox(
+                        label="Website Log", lines=10, interactive=False,
+                        elem_classes=["log-box"],
+                    )
+
             gr.Markdown("---")
             with gr.Row():
                 view_log_btn = gr.Button("📋 View Ingestion Log File", size="sm")
@@ -1514,6 +1551,107 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                 yield ("\n".join(log_lines), *_KB_NOOP)
             # Final yield — refresh KB table now that re-index is complete
             yield ("\n".join(log_lines) + "\n\n✅ Done — KB list updated.", *_kb_refresh())
+
+        # ── Trusted websites ──────────────────────────────────────────────────
+
+        _site_stop = threading.Event()
+
+        def _site_list(name):
+            from rag.websites import saved_sites
+            folder = load_registry().get(name or "", {}).get("folder")
+            sites = saved_sites(folder) if folder else []
+            if not sites:
+                return "No websites saved in this knowledge base." if name else ""
+            lines = ["**Websites in this knowledge base:**"]
+            for site in sites:
+                lines.append(
+                    f"- {site['start_url']} — {len(site.get('pages', {}))} file(s), "
+                    f"under `{site.get('prefix', '/')}`, last fetched "
+                    f"{site.get('last_fetched', '?')[:10]}"
+                )
+            return "\n".join(lines)
+
+        def _site_worker(name, folder, embed_model, ollama_base, log_q, fetch):
+            from rag.websites import WEBSITES_DIR
+            try:
+                fetch(log_q.put)
+            except Exception as exc:
+                log_q.put(f"✗ {exc}")
+                log_q.put(None)
+                return
+            if _site_stop.is_set():
+                log_q.put("Not indexed, because the fetch was stopped.")
+                log_q.put(None)
+                return
+            if not (Path(folder) / WEBSITES_DIR).is_dir():
+                log_q.put(None)
+                return
+            types = load_registry().get(name, {}).get("extensions")
+            if types and not {".md", ".pdf"} <= set(types):
+                set_kb_extensions(name, sorted(set(types) | {".md", ".pdf"}))
+                log_q.put("Added Markdown and PDF to this KB's file types, "
+                          "so the saved pages are indexed.")
+            log_q.put("Indexing…")
+            _ingest_streaming(name, folder, embed_model, ollama_base, log_q)
+
+        def _run_site_job(name, embed_model, ollama_base, fetch):
+            folder = load_registry().get(name or "", {}).get("folder")
+            if not folder:
+                yield "⚠ Select a knowledge base above first.", gr.update()
+                return
+            _site_stop.clear()
+            log_q: queue.Queue[str | None] = queue.Queue()
+            threading.Thread(
+                target=_site_worker,
+                args=(name, folder, embed_model, ollama_base, log_q,
+                      lambda log: fetch(folder, log)),
+                daemon=True,
+            ).start()
+            lines: list[str] = []
+            while True:
+                try:
+                    msg = log_q.get(timeout=2)
+                except queue.Empty:
+                    yield "\n".join(lines[-200:]) + "\n⏳ working…", gr.update()
+                    continue
+                if msg is None:
+                    break
+                lines.append(msg)
+                yield "\n".join(lines[-200:]), gr.update()
+            yield "\n".join(lines[-200:]) + "\n\n✅ Done.", _site_list(name)
+
+        def site_fetch_fn(name, url, prefix, max_pages, pdfs, embed_model, ollama_base):
+            from rag.websites import fetch_site
+            if not (url or "").strip().lower().startswith(("http://", "https://")):
+                yield "⚠ Enter a start address beginning with https://", gr.update()
+                return
+            yield from _run_site_job(
+                name, embed_model, ollama_base,
+                lambda folder, log: fetch_site(
+                    url, folder, int(max_pages or 100), prefix, bool(pdfs), log,
+                    _site_stop.is_set),
+            )
+
+        def site_refresh_fn(name, embed_model, ollama_base):
+            from rag.websites import refresh_sites
+
+            def fetch(folder, log):
+                if not refresh_sites(folder, log, _site_stop.is_set):
+                    log("No websites saved in this knowledge base.")
+            yield from _run_site_job(name, embed_model, ollama_base, fetch)
+
+        site_fetch_btn.click(
+            site_fetch_fn,
+            inputs=[modify_kb_dd, site_url_tb, site_prefix_tb, site_max_nb,
+                    site_pdf_chk, embed_model_box, ollama_url],
+            outputs=[site_log, site_list_md],
+        )
+        site_refresh_btn.click(
+            site_refresh_fn, inputs=[modify_kb_dd, embed_model_box, ollama_url],
+            outputs=[site_log, site_list_md],
+        )
+        site_stop_btn.click(lambda: _site_stop.set(), None, None)
+        modify_kb_dd.change(_site_list, inputs=[modify_kb_dd], outputs=[site_list_md])
 
         reindex_btn.click(
             reindex_kb_fn,
@@ -2573,6 +2711,7 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                         choices=[
                             ("Re-index Knowledge Base", "reindex_kb"),
                             ("CourtListener Search + Ingest", "cl_fetch_ingest"),
+                            ("Refresh Websites + Re-index KB", "refresh_websites"),
                         ],
                         label="Job Type",
                         value="reindex_kb",
@@ -2697,6 +2836,7 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                 jtype_label = {
                     "reindex_kb":      "Re-index KB",
                     "cl_fetch_ingest": "CL Fetch+Ingest",
+                    "refresh_websites": "Refresh Websites",
                 }.get(j.get("type", ""), j.get("type", ""))
                 rows.append([
                     j.get("id", ""),
@@ -2782,12 +2922,12 @@ def build_ui(lan_mode: bool = False) -> gr.Blocks:
                 if freq == "weekly":
                     schedule["day"] = day
 
-            if jtype == "reindex_kb":
+            if jtype in ("reindex_kb", "refresh_websites"):
                 if not kb_name:
                     return "⚠ Select a KB to re-index.", *_refresh_sched()
                 job = {
                     "name":       name,
-                    "type":       "reindex_kb",
+                    "type":       jtype,
                     "kb_name":    kb_name,
                     "force_full": force_full,
                     "schedule":   schedule,
